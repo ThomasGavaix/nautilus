@@ -40,6 +40,7 @@ import {
   routineTitle,
   viewOf,
   TagRefs,
+  TagUse,
   groupUses,
   refsArgs,
   refsSummary,
@@ -310,6 +311,22 @@ class RoutinePanels implements vscode.Disposable {
 
   /** An ST routine: its text in a read-only document, its scope for the
    * live pills (an AOI's: the instance picked; none: no values). */
+  /** Show one use of a tag in a routine already opened: an ST line is
+   * selected, a diagram scrolls to the rung or step and highlights it. */
+  async reveal(source: LogixSource, r: OutlineRoutine, use: TagUse, tag: string): Promise<void> {
+    if (viewOf(r.type) === "st") {
+      const editor = vscode.window.activeTextEditor;
+      const line = Number(/^line (\d+)$/.exec(use.where)?.[1]) - 1;
+      if (!editor || editor.document.uri.scheme !== ST_SCHEME || !(line >= 0 && line < editor.document.lineCount)) return;
+      const range = editor.document.lineAt(line).range;
+      editor.selection = new vscode.Selection(range.start, range.end);
+      editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+      return;
+    }
+    const entry = this.panels.get(source.key + "#" + r.ref.toLowerCase());
+    await entry?.panel.webview.postMessage({ type: "reveal", kind: use.kind, where: use.where, tag });
+  }
+
   private async openST(source: LogixSource, r: OutlineRoutine, key: string): Promise<OpenResult> {
     const existing = this.stDocs.get(key);
     let entry = existing;
@@ -629,11 +646,11 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
       }
       const refs = res.value as TagRefs;
       const routines = routinePicks(outline);
-      type UseItem = vscode.QuickPickItem & { ref?: string };
+      type UseItem = vscode.QuickPickItem & { ref?: string; use?: TagUse };
       const items: UseItem[] = [];
       for (const g of groupUses(refs.uses)) {
         items.push({ label: g.routine, kind: vscode.QuickPickItemKind.Separator });
-        for (const u of g.uses) items.push({ label: u.where, description: u.text, ref: g.ref });
+        for (const u of g.uses) items.push({ label: u.where, description: u.text, ref: g.ref, use: u });
       }
       if (!items.length) items.push({ label: refsSummary(refs), description: "" });
       const hit = await vscode.window.showQuickPick(items, {
@@ -641,7 +658,10 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
         matchOnDescription: true,
       });
       const routine = hit?.ref ? routines.find((r) => r.routine.ref === hit.ref)?.routine : undefined;
-      if (routine) await panels.open(s, routine);
+      if (routine) {
+        const opened = await panels.open(s, routine);
+        if (!opened.error && hit?.use) await panels.reveal(s, routine, hit.use, tag);
+      }
       return refs;
     }),
     // Read an AOI's routines in one instance's context: a picker, or (for

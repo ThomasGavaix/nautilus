@@ -167,3 +167,16 @@ text.nx-forced {
 	fill: var(--nx-forced);
 	font-weight: 800;
 }
+
+/* A search result jumped to (reveal.ts). */
+svg.nx-found {
+	background: color-mix(in srgb, #ffb000 16%, transparent);
+	outline: 2px solid #ffb000;
+	outline-offset: -2px;
+}
+g.nx-found {
+	filter: drop-shadow(0 0 3px #ffb000) drop-shadow(0 0 7px #ffb000);
+}
+.nx-found-tag {
+	filter: drop-shadow(0 0 2px #ffb000) drop-shadow(0 0 5px #ffb000);
+}

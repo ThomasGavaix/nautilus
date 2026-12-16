@@ -4,6 +4,7 @@
 	// `naut fbd edit`. Layout is auto (banded, from topology) except for
 	// nodes the user has dragged — those pin to the (* @layout *) block via
 	// setLayout ops. Diff mode overlays two models read-only.
+	import { revealInDiagram, type RevealMsg } from './reveal';
 	import {
 		SvelteFlow,
 		Background,
@@ -649,6 +650,10 @@
 			} else if (!diffing && lastModel) {
 				render(lastModel, false);
 			}
+			return;
+		}
+		if ((msg as { type: string }).type === 'reveal') {
+			revealInDiagram(msg as unknown as RevealMsg, () => sfcModel);
 			return;
 		}
 		if (msg.type !== 'error') saveViewState({ msg });

@@ -480,7 +480,7 @@ export function groupUses(uses: TagUse[]): { routine: string; ref: string; uses:
 
 /** "3 uses in 2 routines", or what was asked for when nothing is found. */
 export function refsSummary(r: TagRefs): string {
-  if (!r.uses.length) return "no use found (ladder, ST and SFC are searched; FBD is not yet)";
+  if (!r.uses.length) return "no use found in the programs (Add-On Instruction bodies are not searched)";
   const n = groupUses(r.uses).length;
   const more = r.truncated ? " — list cut short" : "";
   return `${r.uses.length} use${r.uses.length === 1 ? "" : "s"} in ${n} routine${n === 1 ? "" : "s"}${more}`;
