@@ -1,0 +1,104 @@
+package l5x
+
+import (
+	"regexp"
+	"strings"
+)
+
+// Where a tag is used: the question a person asks first when reading a
+// controller they did not write. Ladder rungs, structured text lines, SFC
+// steps, transitions and actions, and FBD elements are searched.
+//
+// A hit is a word match on the tag's name as an operand's base: "Motor"
+// matches Motor, Motor.Run and Motor[2].Run, never Pump.Motor (a member of
+// another tag) nor Motor2. Logix names compare case-insensitively. An alias
+// tag is its own name here: uses through its target are not followed.
+
+// TagUse is one place a tag is used.
+type TagUse struct {
+	Ref     string `json:"ref"`     // the routine, as OutlineRoutine.Ref
+	Kind    string `json:"kind"`    // rung | line | step | transition | action | fbd
+	Where   string `json:"where"`   // "rung 19", "line 4", "step S[1]"
+	Text    string `json:"text"`    // the rung, line or condition, trimmed
+	Line    int    `json:"line"`    // 1-based line of the routine in the source
+	Routine string `json:"routine"` // Program/Routine, for display
+	// Access is "read", "write", "read/write", "?" (an instruction whose
+	// direction is not tabled) or "" (named in a comment only).
+	Access string `json:"access,omitempty"`
+	Full   string `json:"-"` // Text without the clip
+}
+
+// TagRefs are the uses of one tag.
+type TagRefs struct {
+	Tag       string   `json:"tag"`
+	Scope     string   `json:"scope,omitempty"` // "" controller, else "Program:<name>"
+	Uses      []TagUse `json:"uses"`
+	Truncated bool     `json:"truncated,omitempty"`
+}
+
+const maxTagUses = 1000
+
+// TagReferences lists where the tag called name is used. scope is "" for a
+// controller tag, else "Program:<name>" for that program's own tag: a
+// program tag is visible in its program only, and a controller tag in every
+// program that has not declared a tag of the same name (which shadows it).
+func TagReferences(f *File, name, scope string) TagRefs {
+	out := TagRefs{Tag: name, Scope: scope, Uses: []TagUse{}}
+	if f == nil || f.Controller == nil || name == "" {
+		return out
+	}
+	re := regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.])` + regexp.QuoteMeta(name) + `(?:[^A-Za-z0-9_]|$)`)
+	// A program's own tag is also reached from another program as
+	// \Program.Tag (a safety tag read from the standard task, say).
+	var remote *regexp.Regexp
+	if prog, ok := strings.CutPrefix(scope, "Program:"); ok {
+		remote = regexp.MustCompile(`(?i)\\` + regexp.QuoteMeta(prog) + `\.` + regexp.QuoteMeta(name) + `(?:[^A-Za-z0-9_]|$)`)
+	}
+	own := map[string]*Program{}
+	for _, p := range f.Controller.Programs {
+		own[p.Name] = p
+	}
+	walkUnits(f, false, func(u codeUnit) bool {
+		match, asName := re, name
+		if scope != "" && !strings.EqualFold(scope, "Program:"+u.program) {
+			if remote == nil {
+				return true
+			}
+			match = remote
+			asName = remoteMark + strings.TrimPrefix(scope, "Program:") + remoteSep + name
+		}
+		if scope == "" && declares(own[u.program], name) {
+			return true
+		}
+		if !match.MatchString(u.text) && !(u.kind == "transition" && match.MatchString(u.comment)) &&
+			!(u.kind == "action" && match.MatchString(u.comment)) {
+			return true
+		}
+		if len(out.Uses) >= maxTagUses {
+			out.Truncated = true
+			return false
+		}
+		out.Uses = append(out.Uses, TagUse{Ref: u.ref, Kind: u.kind, Where: u.where, Text: clipUse(u.text), Full: strings.Join(strings.Fields(u.text), " "),
+			Access: accessOf(unitFlows(f, u), asName), Line: u.line, Routine: u.routine})
+		return true
+	})
+	return out
+}
+
+func declares(p *Program, name string) bool {
+	for _, t := range p.Tags {
+		if strings.EqualFold(t.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// clip keeps a rung or line readable in a list.
+func clipUse(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if r := []rune(s); len(r) > 200 {
+		return string(r[:200]) + "…"
+	}
+	return s
+}

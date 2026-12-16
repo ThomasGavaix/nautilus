@@ -14,6 +14,51 @@ type Outline struct {
 	Tasks      []OutlineTask    `json:"tasks"`
 	Programs   []OutlineProgram `json:"programs"`
 	AOIs       []OutlineAOI     `json:"aois"`
+	// The rest of the Controller Organizer: controller tags, data types and
+	// the I/O configuration. Omitted when the export has none.
+	Tags      []OutlineTag      `json:"tags,omitempty"`
+	DataTypes []OutlineDataType `json:"dataTypes,omitempty"`
+	Modules   []OutlineModule   `json:"modules,omitempty"`
+}
+
+// OutlineTag is one tag, as the tag browser lists it. Dims is "10" or
+// "2 3"; AliasFor is set on an alias tag, which carries no DataType.
+type OutlineTag struct {
+	Name        string `json:"name"`
+	DataType    string `json:"dataType,omitempty"`
+	Dims        string `json:"dims,omitempty"`
+	AliasFor    string `json:"aliasFor,omitempty"`
+	Description string `json:"description,omitempty"`
+	// Comments describe members and bits, keyed by operand (".DN").
+	Comments map[string]string `json:"comments,omitempty"`
+}
+
+// OutlineDataType is one data type and its visible members (the hidden
+// host members behind BOOLs are left out, as Logix Designer hides them).
+// User is false for a module- or product-defined type.
+type OutlineDataType struct {
+	Name        string          `json:"name"`
+	User        bool            `json:"user"`
+	Description string          `json:"description,omitempty"`
+	Members     []OutlineMember `json:"members"`
+}
+
+// OutlineMember is one data type member; Dim is 0 for a scalar.
+type OutlineMember struct {
+	Name     string `json:"name"`
+	DataType string `json:"dataType"`
+	Dim      int    `json:"dim,omitempty"`
+}
+
+// OutlineModule is one I/O module. Parent is the module it hangs off ""
+// for the root (the controller's Local module); Address is the slot or IP
+// address of its upstream port.
+type OutlineModule struct {
+	Name      string `json:"name"`
+	Catalog   string `json:"catalog,omitempty"`
+	Parent    string `json:"parent,omitempty"`
+	Address   string `json:"address,omitempty"`
+	Inhibited bool   `json:"inhibited,omitempty"`
 }
 
 // OutlineTask is one task and the programs it scans, in scan order.
@@ -31,6 +76,7 @@ type OutlineProgram struct {
 	Main     string           `json:"main,omitempty"` // the main routine
 	Disabled bool             `json:"disabled,omitempty"`
 	Routines []OutlineRoutine `json:"routines"`
+	Tags     []OutlineTag     `json:"tags,omitempty"` // program-scoped tags
 }
 
 // OutlineRoutine is one routine. Ref selects it for Ladder (with AOIs on,
@@ -83,7 +129,30 @@ func ProjectOutline(f *File) Outline {
 		o.Programs = append(o.Programs, OutlineProgram{
 			Name: p.Name, Main: p.MainRoutineName, Disabled: p.Disabled,
 			Routines: outlineRoutines("Program:"+p.Name, p.Routines),
+			Tags:     outlineTags(p.Tags),
 		})
+	}
+	o.Tags = outlineTags(c.Tags)
+	for _, d := range c.DataTypes {
+		od := OutlineDataType{Name: d.Name, User: d.User(), Description: d.Description, Members: []OutlineMember{}}
+		for _, m := range d.Members {
+			if !m.Hidden {
+				od.Members = append(od.Members, OutlineMember{Name: m.Name, DataType: m.DataType, Dim: m.Dimension})
+			}
+		}
+		o.DataTypes = append(o.DataTypes, od)
+	}
+	for _, m := range c.Modules {
+		om := OutlineModule{Name: m.Name, Catalog: m.CatalogNumber, Inhibited: m.Inhibited}
+		if m.ParentModule != m.Name {
+			om.Parent = m.ParentModule
+		}
+		for _, port := range m.Ports {
+			if port.Upstream {
+				om.Address = port.Address
+			}
+		}
+		o.Modules = append(o.Modules, om)
 	}
 	for _, a := range c.AOIs {
 		oa := OutlineAOI{
@@ -106,6 +175,14 @@ func ProjectOutline(f *File) Outline {
 		o.AOIs = append(o.AOIs, oa)
 	}
 	return o
+}
+
+func outlineTags(ts []*Tag) []OutlineTag {
+	var out []OutlineTag
+	for _, t := range ts {
+		out = append(out, OutlineTag{Name: t.Name, DataType: t.DataType, Dims: t.Dimensions, AliasFor: t.AliasFor, Description: t.Description, Comments: t.Comments})
+	}
+	return out
 }
 
 func outlineRoutines(scope string, rs []*Routine) []OutlineRoutine {

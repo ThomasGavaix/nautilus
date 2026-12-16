@@ -137,6 +137,7 @@ type owned struct {
 	owner string
 	scope string // "Program:<owner>" or "AOI:<owner>" — see ld.Rung.Scope
 	r     *Routine
+	lang  string // the export's current documentation language
 }
 
 // allRoutines is every program's routine and, with aois, every Add-On
@@ -186,13 +187,13 @@ func allRoutines(f *File, aois bool) []owned {
 	var all []owned
 	for _, p := range f.Controller.Programs {
 		for _, r := range p.Routines {
-			all = append(all, owned{p.Name, "Program:" + p.Name, r})
+			all = append(all, owned{p.Name, "Program:" + p.Name, r, f.CurrentLanguage})
 		}
 	}
 	if aois {
 		for _, a := range f.Controller.AOIs {
 			for _, r := range a.Routines {
-				all = append(all, owned{a.Name, "AOI:" + a.Name, r})
+				all = append(all, owned{a.Name, "AOI:" + a.Name, r, f.CurrentLanguage})
 			}
 		}
 	}

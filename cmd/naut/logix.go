@@ -65,6 +65,18 @@ Usage:
                                        the tags that are instances of it.
                                        What the extension's Logix tree
                                        and routine picker are built from.
+  naut logix graph --refs <tag> [--scope Program:<name>] <file.L5X|->
+                                       Emit where a tag is used, as JSON:
+                                       every ladder rung, structured text
+                                       line and SFC step, transition or
+                                       action that names it (FBD sheets are
+                                       not searched yet). --scope picks a
+                                       program's own tag over a controller
+                                       tag of the same name.
+  naut logix mcp <file.L5X>        Serve the export to an agent over the Model
+                                       Context Protocol (stdio), read-only:
+                                       project, routine, search_tags, tag_uses,
+                                       calls. The file is read once, at start.
   naut logix normalize <file.L5X>  Pin the attributes that move on every
                                        export (ExportDate and friends), so two
                                        exports of unchanged code compare equal.
@@ -229,6 +241,8 @@ func runLogix(args []string) int {
 		return runLogixImport(args[1:])
 	case "graph":
 		return runLogixGraph(args[1:])
+	case "mcp":
+		return runLogixMCP(args[1:])
 	case "normalize":
 		return runLogixNormalize(args[1:])
 	case "info":
@@ -241,6 +255,8 @@ func runLogix(args []string) int {
 		return runLogixMode(args[1:])
 	case "emulate":
 		return runLogixEmulate(args[1:])
+	case "record":
+		return runLogixRecord(args[1:])
 	case "serve":
 		return runLogixServe(args[1:])
 	case "probe":
@@ -547,6 +563,8 @@ func runLogixGraph(args []string) int {
 	fs := flag.NewFlagSet("logix graph", flag.ContinueOnError)
 	aois := fs.Bool("aois", false, "include Add-On Instruction routines")
 	list := fs.Bool("list", false, "emit the project outline instead of a routine")
+	refs := fs.String("refs", "", "emit where this tag is used instead of a routine")
+	scope := fs.String("scope", "", "with --refs: \"Program:<name>\" for that program's own tag (default: a controller tag)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -560,6 +578,14 @@ func runLogixGraph(args []string) int {
 	// ignored, and ignoring an argument reads like it was obeyed.
 	if *list && fs.NArg() == 2 {
 		fmt.Fprintln(os.Stderr, "naut logix graph: --list outlines the whole project; drop the routine name")
+		return 2
+	}
+	if *refs != "" && (*list || *aois || fs.NArg() == 2) {
+		fmt.Fprintln(os.Stderr, "naut logix graph: --refs searches the whole project; drop --list, -aois and the routine name")
+		return 2
+	}
+	if *scope != "" && *refs == "" {
+		fmt.Fprintln(os.Stderr, "naut logix graph: --scope goes with --refs")
 		return 2
 	}
 	if *list && *aois {
@@ -586,6 +612,10 @@ func runLogixGraph(args []string) int {
 	}
 	if *list {
 		_ = enc.Encode(l5x.ProjectOutline(f))
+		return 0
+	}
+	if *refs != "" {
+		_ = enc.Encode(l5x.TagReferences(f, *refs, *scope))
 		return 0
 	}
 	routine := ""

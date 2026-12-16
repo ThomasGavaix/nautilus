@@ -1,6 +1,7 @@
 package l5x
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -251,5 +252,61 @@ func TestOutlineListsAnSFCRoutine(t *testing.T) {
 	o := ProjectOutline(f)
 	if len(o.Programs) != 1 || len(o.Programs[0].Routines) != 1 || o.Programs[0].Routines[0].Type != "SFC" || o.Programs[0].Routines[0].Ref != "Program:P/Chart" {
 		t.Errorf("outline = %+v", o.Programs)
+	}
+}
+
+// The rest of the Controller Organizer: controller and program tags, data
+// types (hidden BOOL hosts left out) and the I/O configuration as a tree
+// (the Local module is its own parent in an export: that makes it the root).
+func TestOutlineListsTagsDataTypesAndModules(t *testing.T) {
+	const src = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RSLogix5000Content SchemaRevision="1.0" TargetName="Io" TargetType="Controller" ContainsContext="true">
+<Controller Use="Target" Name="Io">
+<DataTypes>
+<DataType Name="Motor" Family="NoFamily" Class="User">
+<Description><![CDATA[A motor]]></Description>
+<Members>
+<Member Name="ZZZZZZZZZZMotor0" DataType="SINT" Dimension="0" Radix="Decimal" Hidden="true" ExternalAccess="Read/Write"/>
+<Member Name="Run" DataType="BIT" Dimension="0" Radix="Decimal" Hidden="false" Target="ZZZZZZZZZZMotor0" BitNumber="0" ExternalAccess="Read/Write"/>
+<Member Name="Speeds" DataType="REAL" Dimension="4" Radix="Float" Hidden="false" ExternalAccess="Read/Write"/>
+</Members>
+</DataType>
+</DataTypes>
+<Modules>
+<Module Name="Local" CatalogNumber="5069-L320ERMS2" ParentModule="Local" ParentModPortId="1" Inhibited="false">
+<Ports><Port Id="1" Address="0" Type="5069" Upstream="false"/></Ports>
+</Module>
+<Module Name="Adapter" CatalogNumber="1734-AENT/C" ParentModule="Local" ParentModPortId="2" Inhibited="false">
+<Ports><Port Id="2" Address="192.0.2.20" Type="Ethernet" Upstream="true"/></Ports>
+</Module>
+</Modules>
+<Tags>
+<Tag Name="M1" TagType="Base" DataType="Motor" Dimensions="2" Radix="NullType" Constant="false" ExternalAccess="Read/Write"><Description><![CDATA[Pump]]></Description></Tag>
+<Tag Name="Alias1" TagType="Alias" AliasFor="M1[0].Run" Radix="Decimal" Constant="false" ExternalAccess="Read/Write"/>
+</Tags>
+<Programs>
+<Program Name="P" MainRoutineName="R"><Tags><Tag Name="Loc" TagType="Base" DataType="DINT" Radix="Decimal" Constant="false" ExternalAccess="Read/Write"/></Tags><Routines/></Program>
+</Programs>
+</Controller>
+</RSLogix5000Content>
+`
+	f, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := ProjectOutline(f)
+	if len(o.Tags) != 2 || !reflect.DeepEqual(o.Tags[0], OutlineTag{Name: "M1", DataType: "Motor", Dims: "2", Description: "Pump"}) || o.Tags[1].AliasFor != "M1[0].Run" {
+		t.Errorf("tags = %+v", o.Tags)
+	}
+	if len(o.Programs[0].Tags) != 1 || o.Programs[0].Tags[0].Name != "Loc" {
+		t.Errorf("program tags = %+v", o.Programs[0].Tags)
+	}
+	if len(o.DataTypes) != 1 || !o.DataTypes[0].User || len(o.DataTypes[0].Members) != 2 ||
+		o.DataTypes[0].Members[0].Name != "Run" || o.DataTypes[0].Members[1].Dim != 4 {
+		t.Errorf("data types = %+v", o.DataTypes)
+	}
+	want := []OutlineModule{{Name: "Local", Catalog: "5069-L320ERMS2"}, {Name: "Adapter", Catalog: "1734-AENT/C", Parent: "Local", Address: "192.0.2.20"}}
+	if len(o.Modules) != 2 || o.Modules[0] != want[0] || o.Modules[1] != want[1] {
+		t.Errorf("modules = %+v", o.Modules)
 	}
 }

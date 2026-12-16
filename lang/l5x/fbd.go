@@ -427,7 +427,7 @@ func Draw(f *File, opts LadderOptions) (any, error) {
 	if opts.Routine != "" && f != nil && f.Controller != nil {
 		hits := matchRoutines(allRoutines(f, opts.AOIs), opts.Routine)
 		for _, o := range hits {
-			if o.r.Type != "FBD" && o.r.Type != "ST" {
+			if o.r.Type != "FBD" && o.r.Type != "ST" && o.r.Type != "SFC" {
 				continue
 			}
 			if len(hits) > 1 {
@@ -443,6 +443,14 @@ func Draw(f *File, opts LadderOptions) (any, error) {
 					}
 				}
 				return v, nil
+			}
+			if o.r.Type == "SFC" {
+				m, err := drawSFC(o)
+				if err != nil {
+					return nil, err
+				}
+				stepNotes(f, o.owner, m)
+				return m, nil
 			}
 			return drawFBD(f, o)
 		}

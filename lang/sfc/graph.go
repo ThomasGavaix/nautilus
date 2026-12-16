@@ -140,6 +140,9 @@ type Comment struct {
 	Line    int    `json:"line"`
 	EndLine int    `json:"endLine"`
 	Text    string `json:"text"`
+	// At is the step a note belongs to, "" for a free one. Only a chart
+	// read from another tool's export sets it.
+	At string `json:"at,omitempty"`
 }
 
 // shareAnyStep reports whether two step-sets have any member in common
