@@ -28,6 +28,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // File is a parsed L5X export: the <RSLogix5000Content> envelope and the
@@ -45,6 +46,7 @@ type File struct {
 	ExportDate       string
 	ExportOptions    string
 	ContainsContext  bool
+	CurrentLanguage  string // of localized documentation, "" for none
 
 	Controller *Controller
 }
@@ -387,6 +389,7 @@ func Parse(src []byte) (*File, error) {
 	src = bytes.TrimPrefix(src, []byte("\xef\xbb\xbf"))
 	lines := newLineIndex(src)
 	dec := xml.NewDecoder(bytes.NewReader(src))
+	defer currentLanguage.Delete(dec)
 
 	f := &File{}
 	for {
@@ -411,6 +414,8 @@ func Parse(src []byte) (*File, error) {
 		f.ExportDate = attr(se, "ExportDate")
 		f.ExportOptions = attr(se, "ExportOptions")
 		f.ContainsContext = attr(se, "ContainsContext") == "true"
+		f.CurrentLanguage = attr(se, "CurrentLanguage")
+		currentLanguage.Store(dec, f.CurrentLanguage)
 		ctrl, err := parseController(dec, src, lines)
 		if err != nil {
 			return nil, err
@@ -1236,10 +1241,17 @@ func lineText(dec *xml.Decoder, se xml.StartElement) (string, error) {
 	return strings.TrimRight(strings.TrimLeft(b.String(), "\r\n"), " \t\r\n"), nil
 }
 
+// A project documented in several languages nests one Localized* element
+// per language inside the description or comment: the one in the project's
+// current language is read, else the first that says something.
+var currentLanguage sync.Map // *xml.Decoder -> string, during a Parse
+
 // text consumes the element currently open and returns its character data,
 // trimmed. L5X wraps documentation in CDATA, usually on its own line.
 func text(dec *xml.Decoder, se xml.StartElement) (string, error) {
-	var b strings.Builder
+	want, _ := currentLanguage.Load(dec)
+	var b, local strings.Builder
+	var lang, chosen, first string
 	depth := 1
 	for depth > 0 {
 		tok, err := dec.Token()
@@ -1252,15 +1264,36 @@ func text(dec *xml.Decoder, se xml.StartElement) (string, error) {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			depth++
+			if depth == 2 && strings.HasPrefix(t.Name.Local, "Localized") {
+				lang = attr(t, "Lang")
+				local.Reset()
+			}
 		case xml.EndElement:
 			depth--
+			if depth == 1 && strings.HasPrefix(t.Name.Local, "Localized") {
+				v := strings.TrimSpace(local.String())
+				if first == "" {
+					first = v
+				}
+				if l, _ := want.(string); chosen == "" && strings.EqualFold(lang, l) {
+					chosen = v
+				}
+			}
 		case xml.CharData:
-			if depth == 1 {
+			switch depth {
+			case 1:
 				b.Write(t)
+			case 2:
+				local.Write(t)
 			}
 		}
 	}
-	return strings.TrimSpace(b.String()), nil
+	for _, v := range []string{strings.TrimSpace(b.String()), chosen, first} {
+		if v != "" {
+			return v, nil
+		}
+	}
+	return "", nil
 }
 
 // rawElement consumes the element currently open and returns it re-encoded,
