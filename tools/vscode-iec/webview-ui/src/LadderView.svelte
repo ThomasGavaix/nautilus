@@ -1284,6 +1284,12 @@
 				</div>
 			{:else}
 				{@const { r, lay, problems } = b.x}
+			{#if !editable && r.comment}
+				<!-- SVG text does not wrap: a comment nobody edits reads above its rung. -->
+				<div class="note" data-kind="comment">
+					{#each r.comment.split('\n') as line, i (i)}<div class="noteline">{line}</div>{/each}
+				</div>
+			{/if}
 			<svg
 				width={canvasW * zoom}
 				height={lay.height * zoom}
@@ -1311,7 +1317,7 @@
 						class:selected={selected?.whole === true && selected.rung === r.name}
 						use:rungNameInteract={r.name}
 					>{#if editable}<title>rung {r.name} — click: select the rung (Del deletes it) · dblclick: rename</title>{/if}{r.name}</tspan>
-					{#if r.comment}
+					{#if r.comment && editable}
 						<tspan
 							dx="8"
 							class="rungcomment"

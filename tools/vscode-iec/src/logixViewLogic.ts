@@ -12,8 +12,45 @@
 export interface Outline {
   controller: string;
   tasks: { name: string; type: string; rateMs?: number; programs: string[] }[];
-  programs: { name: string; main?: string; disabled?: boolean; routines: OutlineRoutine[] }[];
+  programs: { name: string; main?: string; disabled?: boolean; routines: OutlineRoutine[]; tags?: OutlineTag[] }[];
   aois: { name: string; revision?: string; routines: OutlineRoutine[]; instances: AOIInstance[] }[];
+  // Absent from a naut that predates them: the tree then has no such folders.
+  tags?: OutlineTag[];
+  dataTypes?: { name: string; user: boolean; description?: string; members: { name: string; dataType: string; dim?: number }[] }[];
+  modules?: OutlineModule[];
+}
+
+export interface OutlineTag {
+  name: string;
+  dataType?: string;
+  dims?: string;
+  aliasFor?: string;
+  description?: string;
+  comments?: Record<string, string>; // by operand: ".DN", "[3]"
+}
+
+export interface OutlineModule {
+  name: string;
+  catalog?: string;
+  parent?: string; // absent for the root (the controller's Local module)
+  address?: string;
+  inhibited?: boolean;
+}
+
+/** What a routine's elements are called, by lower-cased operand: tag
+ * descriptions and member comments, a program's own tag over a controller
+ * tag of the same name. */
+export function descriptionMap(o: Outline, ref: string): Record<string, string> {
+  const program = /^Program:([^/]+)\//.exec(ref)?.[1];
+  const byName = new Map<string, OutlineTag>();
+  for (const t of o.tags ?? []) byName.set(t.name.toLowerCase(), t);
+  for (const t of o.programs.find((p) => p.name === program)?.tags ?? []) byName.set(t.name.toLowerCase(), t);
+  const out: Record<string, string> = {};
+  for (const [name, t] of byName) {
+    if (t.description) out[name] = t.description.replace(/\s+/g, " ").trim();
+    for (const [operand, text] of Object.entries(t.comments ?? {})) out[name + operand.toLowerCase()] = text.replace(/\s+/g, " ").trim();
+  }
+  return out;
 }
 
 export interface OutlineRoutine {
@@ -54,9 +91,9 @@ export function graphFailure(stderr: string, fallback: string): string {
 
 /** Which view shows a routine: the ladder view for RLL, the FBD preview
  * for FBD, a read-only text document for ST (`naut logix graph` emits
- * each). undefined for what is not shown yet (SFC), which is listed and
- * says so instead of disappearing. */
-export function viewOf(type: string): "ld" | "fbd" | "st" | undefined {
+ * each), the SFC view for SFC. undefined for a language not shown yet,
+ * which is listed and says so instead of disappearing. */
+export function viewOf(type: string): "ld" | "fbd" | "st" | "sfc" | undefined {
   switch (type.toUpperCase()) {
     case "RLL":
       return "ld";
@@ -64,6 +101,8 @@ export function viewOf(type: string): "ld" | "fbd" | "st" | undefined {
       return "fbd";
     case "ST":
       return "st";
+    case "SFC":
+      return "sfc";
   }
   return undefined;
 }
@@ -85,6 +124,13 @@ export function modelMessage(
     return {
       message: { type: "model", model, title, readOnly: true },
       drawn: { elements: Array.isArray(nodes) ? nodes.length : 0 },
+    };
+  }
+  if (viewOf(type) === "sfc") {
+    const steps = (model as { steps?: unknown[] }).steps;
+    return {
+      message: { type: "sfcModel", model, title, readOnly: true },
+      drawn: { elements: Array.isArray(steps) ? steps.length : 0 },
     };
   }
   const rungs = (model as { rungs?: unknown[] }).rungs;
@@ -115,7 +161,9 @@ export type TreeNode =
   | { kind: "task"; label: string; description: string; children: TreeNode[] }
   | { kind: "program"; label: string; description?: string; children: TreeNode[] }
   | { kind: "aoi"; label: string; description?: string; children: TreeNode[] }
-  | { kind: "routine"; label: string; description: string; routine: OutlineRoutine; main: boolean };
+  | { kind: "routine"; label: string; description: string; routine: OutlineRoutine; main: boolean }
+  // A tag, data type, member or I/O module: shown, not opened.
+  | { kind: "node"; label: string; description?: string; tooltip?: string; icon: string; children: TreeNode[] };
 
 function taskDescription(t: Outline["tasks"][number]): string {
   const kind = t.type ? t.type.charAt(0) + t.type.slice(1).toLowerCase() : "";
@@ -129,6 +177,29 @@ function routineNode(r: OutlineRoutine, main: boolean): TreeNode {
   return { kind: "routine", label: r.name, description: parts.join(" · "), routine: r, main };
 }
 
+/** "DINT", "REAL[4]", "BOOL[2 3]" — a type with its array dimensions. */
+function typeText(dataType: string | undefined, dims: string | undefined): string {
+  const t = dataType ?? "";
+  return dims ? `${t}[${dims.trim().split(/\s+/).join(",")}]` : t;
+}
+
+function tagNode(t: OutlineTag): TreeNode {
+  const alias = t.aliasFor ? `alias of ${t.aliasFor}` : typeText(t.dataType, t.dims);
+  return {
+    kind: "node",
+    label: t.name,
+    description: t.description ? `${alias} · ${t.description}` : alias,
+    tooltip: t.description ? `${t.name} — ${alias}\n${t.description}` : `${t.name} — ${alias}`,
+    icon: t.aliasFor ? "symbol-reference" : "symbol-variable",
+    children: [],
+  };
+}
+
+function tagsFolder(label: string, tags: OutlineTag[] | undefined): TreeNode[] {
+  if (!tags?.length) return [];
+  return [{ kind: "node", label, description: String(tags.length), icon: "symbol-variable", children: tags.map(tagNode) }];
+}
+
 function programNode(p: Outline["programs"][number]): TreeNode {
   // The main routine first, as Studio lists it; the rest in export order.
   const rs = [...p.routines].sort((a, b) => Number(b.name === p.main) - Number(a.name === p.main));
@@ -136,8 +207,64 @@ function programNode(p: Outline["programs"][number]): TreeNode {
     kind: "program",
     label: p.name,
     description: p.disabled ? "disabled" : undefined,
-    children: rs.map((r) => routineNode(r, r.name === p.main)),
+    children: [...tagsFolder("Program Tags", p.tags), ...rs.map((r) => routineNode(r, r.name === p.main))],
   };
+}
+
+function dataTypeFolders(o: Outline): TreeNode[] {
+  const out: TreeNode[] = [];
+  for (const [label, user] of [["User-Defined", true], ["Module-Defined", false]] as const) {
+    const ts = (o.dataTypes ?? []).filter((d) => d.user === user);
+    if (!ts.length) continue;
+    out.push({
+      kind: "node",
+      label,
+      description: String(ts.length),
+      icon: "symbol-struct",
+      children: ts.map((d) => ({
+        kind: "node",
+        label: d.name,
+        description: d.description,
+        tooltip: d.description ? `${d.name}\n${d.description}` : d.name,
+        icon: "symbol-struct",
+        children: d.members.map((m) => ({
+          kind: "node",
+          label: m.name,
+          description: typeText(m.dataType, m.dim ? String(m.dim) : undefined),
+          icon: "symbol-field",
+          children: [],
+        })),
+      })),
+    });
+  }
+  return out;
+}
+
+/** The I/O configuration as Studio shows it: modules under the module
+ * they hang off, the controller's Local module at the root. A module
+ * whose parent is not in the export is a root too, rather than lost. */
+function moduleTree(modules: OutlineModule[] | undefined): TreeNode[] {
+  if (!modules?.length) return [];
+  const known = new Set(modules.map((m) => m.name.toLowerCase()));
+  const kids = new Map<string, OutlineModule[]>();
+  const roots: OutlineModule[] = [];
+  for (const m of modules) {
+    const parent = m.parent?.toLowerCase();
+    if (parent && known.has(parent)) kids.set(parent, [...(kids.get(parent) ?? []), m]);
+    else roots.push(m);
+  }
+  const node = (m: OutlineModule): TreeNode => {
+    const bits = [m.catalog, m.address, m.inhibited ? "inhibited" : undefined].filter(Boolean);
+    return {
+      kind: "node",
+      label: m.name,
+      description: bits.join(" · "),
+      tooltip: `${m.name}${bits.length ? " — " + bits.join(" · ") : ""}`,
+      icon: m.inhibited ? "circle-slash" : "chip",
+      children: (kids.get(m.name.toLowerCase()) ?? []).map(node),
+    };
+  };
+  return roots.map(node);
 }
 
 /** The Controller Organizer: tasks and the programs they scan (in scan
@@ -147,7 +274,7 @@ function programNode(p: Outline["programs"][number]): TreeNode {
 export function buildTree(o: Outline): TreeNode[] {
   const byName = new Map(o.programs.map((p) => [p.name.toLowerCase(), p]));
   const scheduled = new Set<string>();
-  const out: TreeNode[] = [];
+  const out: TreeNode[] = [...tagsFolder("Controller Tags", o.tags)];
   if (o.tasks.length) {
     out.push({
       kind: "folder",
@@ -181,6 +308,10 @@ export function buildTree(o: Outline): TreeNode[] {
       })),
     });
   }
+  const types = dataTypeFolders(o);
+  if (types.length) out.push({ kind: "folder", label: "Data Types", children: types });
+  const io = moduleTree(o.modules);
+  if (io.length) out.push({ kind: "folder", label: "I/O Configuration", children: io });
   return out;
 }
 
@@ -283,4 +414,74 @@ export function resolveInstance(
   const choices = instanceChoices(o, aoi);
   if (picked && (!o || choices.some((c) => c.served === picked.served))) return picked;
   return choices.length === 1 ? choices[0] : undefined;
+}
+
+// ── tag search and where-used ────────────────────────────────────────────
+// "Where is this tag used?" is the first question about a controller you
+// did not write. The picker lists every tag the outline knows; the uses
+// come from `naut logix graph --refs` (ladder, ST and SFC; FBD not yet).
+
+export interface TagUse {
+  ref: string; // the routine, as OutlineRoutine.ref
+  kind: string; // rung | line | step | transition | action
+  where: string; // "rung 19"
+  text: string;
+  line: number;
+  routine: string; // "Program/Routine", for display
+}
+
+export interface TagRefs {
+  tag: string;
+  scope?: string;
+  uses: TagUse[];
+  truncated?: boolean;
+}
+
+/** The uses of a tag. Flags before the positional, as for the others. */
+export function refsArgs(tag: string, scope?: string): string[] {
+  return ["logix", "graph", "--refs", tag, ...(scope ? ["--scope", scope] : []), "-"];
+}
+
+export interface TagPick {
+  label: string;
+  description: string;
+  detail?: string;
+  tag: string;
+  scope?: string;
+}
+
+/** Every tag of the outline: controller tags, then each program's. The
+ * description is what you search by (type and where it lives), the detail
+ * the tag's own description. */
+export function tagPicks(o: Outline): TagPick[] {
+  const pick = (t: OutlineTag, scope?: string): TagPick => ({
+    label: t.name,
+    description: [t.aliasFor ? `alias of ${t.aliasFor}` : typeText(t.dataType, t.dims), scope ? scope.replace(/^Program:/, "") : "controller"].join(" · "),
+    detail: t.description,
+    tag: t.name,
+    scope,
+  });
+  return [
+    ...(o.tags ?? []).map((t) => pick(t)),
+    ...o.programs.flatMap((p) => (p.tags ?? []).map((t) => pick(t, "Program:" + p.name))),
+  ];
+}
+
+/** The uses grouped by routine, in the order found. */
+export function groupUses(uses: TagUse[]): { routine: string; ref: string; uses: TagUse[] }[] {
+  const out: { routine: string; ref: string; uses: TagUse[] }[] = [];
+  for (const u of uses) {
+    const last = out[out.length - 1];
+    if (last && last.ref === u.ref) last.uses.push(u);
+    else out.push({ routine: u.routine, ref: u.ref, uses: [u] });
+  }
+  return out;
+}
+
+/** "3 uses in 2 routines", or what was asked for when nothing is found. */
+export function refsSummary(r: TagRefs): string {
+  if (!r.uses.length) return "no use found (ladder, ST and SFC are searched; FBD is not yet)";
+  const n = groupUses(r.uses).length;
+  const more = r.truncated ? " — list cut short" : "";
+  return `${r.uses.length} use${r.uses.length === 1 ? "" : "s"} in ${n} routine${n === 1 ? "" : "s"}${more}`;
 }

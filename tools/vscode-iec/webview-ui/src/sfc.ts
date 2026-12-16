@@ -46,7 +46,7 @@ export type SfcTransition = {
 
 export type SfcAction = { id: string; name: string; body: string; line: number; endLine: number; status?: DiffStatus };
 export type SfcVar = { name: string; type: string; init?: string; section: string; line: number };
-export type SfcComment = { line: number; endLine: number; text: string; status?: DiffStatus };
+export type SfcComment = { line: number; endLine: number; text: string; at?: string; status?: DiffStatus };
 
 export type SfcModel = {
 	name: string;
@@ -107,6 +107,7 @@ export const G = {
 	MARGIN: 40,
 	NOTE_W: 220,
 	NOTE_H: 30,
+	NOTE_LINE_H: 14,
 	CHIP_W: 190,
 	CHIP_H: 40,
 } as const;
@@ -467,6 +468,7 @@ function placeSfc(model: SfcModel, rankExtra: number[]): SfcLayout {
 
 	const comments = model.comments ?? [];
 	const notes: PlacedNote[] = comments.map((c, i) => {
+		// A note that belongs to a step is placed once the steps are.
 		const autoX = G.MARGIN + i * (G.NOTE_W + 12);
 		const autoY = G.MARGIN;
 		const pin = model.layout?.[commentId(i)];
@@ -476,13 +478,19 @@ function placeSfc(model: SfcModel, rankExtra: number[]): SfcLayout {
 			x: pin ? pin.x : autoX,
 			y: pin ? pin.y : autoY,
 			w: G.NOTE_W,
-			h: G.NOTE_H,
+			h: G.NOTE_H + (c.text.split('\n').length - 1) * G.NOTE_LINE_H,
 			pinned: !!pin,
 		};
 	});
 	// Reserve a band for the notes strip: every step rank shifts down to make
 	// room, so a comment never overlaps step 0's row.
-	const notesBand = notes.length > 0 ? G.NOTE_H + 24 : 0;
+	const free = notes.filter((n) => !n.c.at);
+	const notesBand = free.length > 0 ? Math.max(...free.map((n) => n.h)) + 24 : 0;
+	free.forEach((n, i) => {
+		if (!n.pinned) n.x = G.MARGIN + i * (G.NOTE_W + 12);
+	});
+	// Attached notes get a lane left of each step column.
+	const noteLane = free.length < notes.length ? G.NOTE_W + 16 : 0;
 
 	// Column pitch: a box, its action table (the widest in the chart) and a
 	// clear gap — side-by-side steps never run a table into the next box.
@@ -498,15 +506,13 @@ function placeSfc(model: SfcModel, rankExtra: number[]): SfcLayout {
 		return f !== to;
 	});
 	const maxAssocW = Math.max(ASSOC_MIN_W, ...(model.steps ?? []).map(assocTableWidth));
-	const colW = Math.max(
-		G.COL_W,
-		G.STEP_W + ASSOC_GAP + maxAssocW + 32 + (anchoredOrphan ? CHIP_GAP + G.CHIP_W : 0)
-	);
+	const colW =
+		noteLane + Math.max(G.COL_W, G.STEP_W + ASSOC_GAP + maxAssocW + 32 + (anchoredOrphan ? CHIP_GAP + G.CHIP_W : 0));
 
 	for (const s of model.steps ?? []) {
 		const rank = rankOf.get(s.id) ?? 0;
 		const col = colOf.get(s.id) ?? 0;
-		const autoX = G.MARGIN + col * colW;
+		const autoX = G.MARGIN + noteLane + col * colW;
 		const autoY = G.MARGIN + notesBand + rank * G.RANK_H + rankShift(rank);
 		const pin = model.layout?.[s.id];
 		const x = pin ? pin.x : autoX;
@@ -525,6 +531,15 @@ function placeSfc(model: SfcModel, rankExtra: number[]): SfcLayout {
 		};
 		steps.push(p);
 		byId.set(s.id, p);
+	}
+	// Several notes of one step stack downwards.
+	const noteBottom = new Map<string, number>();
+	for (const n of notes) {
+		const p = n.c.at ? byId.get(n.c.at) : undefined;
+		if (!p || n.pinned) continue;
+		n.x = p.x - G.NOTE_W - 16;
+		n.y = noteBottom.get(p.id) ?? p.y;
+		noteBottom.set(p.id, n.y + n.h + 6);
 	}
 
 	const centerX = (p: PlacedStep) => p.x + p.w / 2;

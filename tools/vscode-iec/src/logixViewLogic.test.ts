@@ -7,7 +7,12 @@ import { test } from "node:test";
 import {
   Outline,
   TreeNode,
+  descriptionMap,
   buildTree,
+  groupUses,
+  refsArgs,
+  refsSummary,
+  tagPicks,
   drawable,
   aoiOf,
   graphFailure,
@@ -25,7 +30,7 @@ import {
 } from "./logixViewLogic";
 
 // Modelled on `naut logix graph --list lang/l5x/testdata/logixview.L5X`,
-// with an SFC routine added (the fixture has none) so "not drawn" is tested.
+// with an SFC routine added (the fixture has none).
 const outline: Outline = {
   controller: "ViewDemo",
   tasks: [
@@ -124,13 +129,13 @@ test("no tasks and no AOIs: no empty folders", () => {
   assert.deepEqual(tree.map((n) => n.label), ["Unscheduled Programs"]);
 });
 
-test("the picker offers every routine, owner-qualified, saying what cannot be drawn", () => {
+test("the picker offers every routine, owner-qualified, saying what cannot be drawn (none today)", () => {
   const picks = routinePicks(outline).map((p) => [p.label, p.description]);
   assert.deepEqual(picks, [
     ["MainProgram/FlowLogic", "FBD"],
     ["MainProgram/MainRoutine", "RLL"],
     ["MainProgram/Totals", "ST"],
-    ["Aux/Sequence", "SFC · not drawn yet"],
+    ["Aux/Sequence", "SFC"],
     ["Aux/Tally", "RLL"],
     ["Spare/Main", "RLL"],
     ["AOI:Scaler/Logic", "RLL"],
@@ -138,20 +143,24 @@ test("the picker offers every routine, owner-qualified, saying what cannot be dr
   ]);
 });
 
-test("ladder, FBD and ST are shown, each by its own view; SFC not yet", () => {
+test("ladder, FBD, ST and SFC are shown, each by its own view", () => {
   assert.equal(viewOf("RLL"), "ld");
   assert.equal(viewOf("rll"), "ld");
   assert.equal(viewOf("FBD"), "fbd");
   assert.equal(viewOf("fbd"), "fbd");
   assert.equal(viewOf("ST"), "st");
   assert.equal(viewOf("st"), "st");
-  for (const t of ["SFC", ""]) {
+  assert.equal(viewOf("SFC"), "sfc");
+  assert.equal(viewOf("sfc"), "sfc");
+  // A language a newer export might carry is listed and says so, not drawn.
+  for (const t of ["", "XYZ"]) {
     assert.equal(viewOf(t), undefined, t);
     assert.equal(drawable(t), false, t);
   }
   assert.equal(drawable("ST"), true);
-  const sfc = outline.programs[1].routines[0];
-  assert.match(notDrawnMessage(sfc), /Aux\/Sequence is Sequential Function Chart \(SFC\)/);
+  assert.equal(drawable("SFC"), true);
+  const other = { name: "Sequence", type: "XYZ", ref: "Program:Aux/Sequence", line: 1 };
+  assert.match(notDrawnMessage(other), /Aux\/Sequence is XYZ \(XYZ\)/);
 });
 // The FBD preview takes a "model" message and the ladder view an
 // "ldModel"; both read-only, and what was drawn is counted for the caller.
@@ -161,6 +170,8 @@ test("a routine's model goes to its own view, read-only", () => {
   const ld = modelMessage("RLL", { rungs: [{}] }, "t");
   assert.deepEqual(ld, { message: { type: "ldModel", model: { rungs: [{}] }, title: "t", readOnly: true }, drawn: { rungs: 1 } });
   assert.deepEqual(modelMessage("FBD", {}, "t").drawn, { elements: 0 });
+  const sfc = modelMessage("SFC", { steps: [{}, {}] }, "t");
+  assert.deepEqual(sfc, { message: { type: "sfcModel", model: { steps: [{}, {}] }, title: "t", readOnly: true }, drawn: { elements: 2 } });
 });
 
 test("titles drop Program: but keep AOI:", () => {
@@ -269,4 +280,112 @@ test("resolveInstance keeps a pick the project still has, and only that", () => 
   const none: Outline = { ...outline, aois: [{ name: "Scaler", routines: [], instances: [] }] };
   assert.equal(resolveInstance(tank, none, "Scaler"), undefined, "a pick gone and nothing left: none");
   assert.deepEqual(resolveInstance(tank, undefined, "Scaler"), tank, "outline unknown: keep it");
+});
+
+// ── tags, data types and I/O, the rest of the Controller Organizer ───────
+
+const labels = (ns: TreeNode[]) => ns.map((n) => n.label);
+const kids = (n: TreeNode | undefined): TreeNode[] => (n && "children" in n ? n.children : []);
+
+test("a naut that predates tags, data types and modules adds no folders", () => {
+  assert.ok(!labels(buildTree(outline)).some((l) => /Tags|Data Types|I\/O/.test(l)));
+});
+
+test("controller tags come first, program tags first in their program, with type and dimensions", () => {
+  const tree = buildTree({
+    ...outline,
+    tags: [
+      { name: "Speeds", dataType: "REAL", dims: "4", description: "setpoints" },
+      { name: "Grid", dataType: "DINT", dims: "2 3" },
+      { name: "Al", aliasFor: "Speeds[0]" },
+    ],
+    programs: outline.programs.map((p, i) => (i === 0 ? { ...p, tags: [{ name: "Loc", dataType: "BOOL" }] } : p)),
+  });
+  assert.equal(tree[0].label, "Controller Tags");
+  const [speeds, grid, alias] = kids(tree[0]) as Extract<TreeNode, { kind: "node" }>[];
+  assert.equal(speeds.description, "REAL[4] · setpoints");
+  assert.equal(grid.description, "DINT[2,3]");
+  assert.equal(alias.description, "alias of Speeds[0]");
+  const prog = tree.flatMap(kids).flatMap(kids).find((n) => n.kind === "program" && n.label === outline.programs[0].name);
+  assert.equal(kids(prog)[0].label, "Program Tags");
+  assert.equal(kids(kids(prog)[0])[0].label, "Loc");
+});
+
+test("data types are split user / module-defined and list their members", () => {
+  const tree = buildTree({
+    ...outline,
+    dataTypes: [
+      { name: "Motor", user: true, members: [{ name: "Run", dataType: "BIT" }, { name: "Speeds", dataType: "REAL", dim: 4 }] },
+      { name: "Card", user: false, members: [] },
+    ],
+  });
+  const dt = tree.find((n) => n.label === "Data Types");
+  assert.deepEqual(labels(kids(dt)), ["User-Defined", "Module-Defined"]);
+  const motor = kids(kids(dt)[0])[0];
+  assert.equal(motor.label, "Motor");
+  assert.deepEqual(kids(motor).map((m) => [m.label, "description" in m ? m.description : ""]), [["Run", "BIT"], ["Speeds", "REAL[4]"]]);
+});
+
+test("I/O configuration nests modules under their parent; a module whose parent is missing stays a root", () => {
+  const tree = buildTree({
+    ...outline,
+    modules: [
+      { name: "Local", catalog: "5069-L320ERMS2" },
+      { name: "Adapter", catalog: "1734-AENT/C", parent: "Local", address: "192.0.2.20" },
+      { name: "Card1", catalog: "1734-IB8S/B", parent: "adapter", inhibited: true },
+      { name: "Orphan", parent: "Gone" },
+    ],
+  });
+  const io = tree.find((n) => n.label === "I/O Configuration");
+  assert.deepEqual(labels(kids(io)), ["Local", "Orphan"]);
+  const adapter = kids(kids(io)[0])[0];
+  assert.equal("description" in adapter && adapter.description, "1734-AENT/C · 192.0.2.20");
+  const card = kids(adapter)[0];
+  assert.equal("description" in card && card.description, "1734-IB8S/B · inhibited");
+});
+
+// ── tag search and where-used ────────────────────────────────────────────
+
+test("the tag picker lists controller tags then each program's, searchable by type and owner", () => {
+  const picks = tagPicks({
+    ...outline,
+    tags: [{ name: "Speeds", dataType: "REAL", dims: "4", description: "setpoints" }, { name: "Al", aliasFor: "Speeds[0]" }],
+    programs: outline.programs.map((p, i) => (i === 0 ? { ...p, tags: [{ name: "Loc", dataType: "BOOL" }] } : p)),
+  });
+  assert.deepEqual(
+    picks.map((p) => [p.label, p.description, p.scope]),
+    [
+      ["Speeds", "REAL[4] · controller", undefined],
+      ["Al", "alias of Speeds[0] · controller", undefined],
+      ["Loc", `BOOL · ${outline.programs[0].name}`, `Program:${outline.programs[0].name}`],
+    ]
+  );
+  assert.equal(picks[0].detail, "setpoints");
+  assert.deepEqual(tagPicks(outline), []);
+});
+
+test("the uses query puts its flags before the positional, scope only for a program tag", () => {
+  assert.deepEqual(refsArgs("Motor"), ["logix", "graph", "--refs", "Motor", "-"]);
+  assert.deepEqual(refsArgs("Motor", "Program:P"), ["logix", "graph", "--refs", "Motor", "--scope", "Program:P", "-"]);
+});
+
+test("uses are grouped by routine and summarised, saying so when the list is cut", () => {
+  const u = (ref: string, where: string) => ({ ref, kind: "rung", where, text: "", line: 1, routine: ref.slice(8) });
+  const uses = [u("Program:P/A", "rung 1"), u("Program:P/A", "rung 4"), u("Program:P/B", "rung 0")];
+  assert.deepEqual(groupUses(uses).map((g) => [g.routine, g.uses.length]), [["P/A", 2], ["P/B", 1]]);
+  assert.equal(refsSummary({ tag: "T", uses }), "3 uses in 2 routines");
+  assert.equal(refsSummary({ tag: "T", uses: uses.slice(0, 1), truncated: true }), "1 use in 1 routine — list cut short");
+  assert.match(refsSummary({ tag: "T", uses: [] }), /no use found/);
+});
+
+test("descriptionMap: a program tag shadows a controller tag, member comments are keyed by operand", () => {
+  const o = {
+    controller: "C",
+    tasks: [],
+    aois: [],
+    tags: [{ name: "Level", description: "plant\nlevel" }, { name: "T1", comments: { ".DN": "done" } }],
+    programs: [{ name: "P", routines: [], tags: [{ name: "Level", description: "local level" }] }],
+  };
+  assert.deepStrictEqual(descriptionMap(o, "Program:P/Main"), { level: "local level", "t1.dn": "done" });
+  assert.strictEqual(descriptionMap(o, "AOI:A/Logic").level, "plant level");
 });

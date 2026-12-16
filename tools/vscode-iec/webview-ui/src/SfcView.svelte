@@ -34,7 +34,8 @@
 		type SfcModel,
 		type SfcStep,
 		type SfcTransition,
-		type TransRoute
+		type TransRoute,
+		G
 	} from './sfc';
 	import { live, liveValue, liveForced } from './liveState.svelte';
 	import { readClip, typingTarget, writeClip } from './clipboard';
@@ -1353,7 +1354,7 @@ if ((ev.key === 'Enter' || ev.key === 'F2') && !ev.ctrlKey && !ev.metaKey && !ev
 			<g class="note {n.c.status ?? ''}" data-kind="comment" data-id={commentId(n.index)} class:editable class:selected={isSelComment(n.index)} transform="translate({npos.x}, {npos.y})" onpointerdown={(e) => beginNoteDrag(e, n)} onclick={(e) => selectComment(e, n.index)}>
 				<title>comment{editable ? ' — click: select · dblclick: edit (empty text deletes) · drag: pin position · Del: delete' : ''}</title>
 				<rect width={n.w} height={n.h} rx="3" class="notebox" ondblclick={(e) => editComment(e, n)} />
-				<text x="8" y="19" class="notetext">{n.c.text.split('\n')[0]}</text>
+				{#each n.c.text.split('\n') as line, i (i)}<text x="8" y={19 + i * G.NOTE_LINE_H} class="notetext">{line}</text>{/each}
 				{#if n.pinned}
 					<circle cx="-6" cy="-6" r="3" class="pindot"><title>pinned position — "auto layout" clears all pins</title></circle>
 				{/if}

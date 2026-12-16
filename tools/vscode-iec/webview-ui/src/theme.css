@@ -22,7 +22,7 @@
 	--nx-ui-ink: var(--vscode-foreground, #ccc); /* chrome/UI ink */
 	--nx-input-ink: var(--vscode-input-foreground, #ccc);
 	--nx-muted: var(--vscode-descriptionForeground, #888);
-	--nx-comment: var(--vscode-editorLineNumber-foreground, #6a9955);
+	--nx-comment: var(--vscode-terminal-ansiGreen, #6a9955);
 
 	/* lines & emphasis */
 	--nx-border: var(--vscode-editorWidget-border, rgba(128, 128, 128, 0.4));

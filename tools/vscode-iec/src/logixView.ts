@@ -32,12 +32,18 @@ import {
   drawable,
   graphFailure,
   modelMessage,
+  descriptionMap,
   notDrawnMessage,
   outlineArgs,
   routineArgs,
   routinePicks,
   routineTitle,
   viewOf,
+  TagRefs,
+  groupUses,
+  refsArgs,
+  refsSummary,
+  tagPicks,
 } from "./logixViewLogic";
 
 /** Where the view's L5X comes from: a file now, an upload later. */
@@ -176,6 +182,13 @@ class OutlineTree implements vscode.TreeDataProvider<Item> {
       item.iconPath = new vscode.ThemeIcon(el.main ? "star-full" : drawable(el.routine.type) ? "symbol-event" : "circle-slash");
       item.tooltip = `${routineTitle(el.routine)} (${el.routine.type}) — line ${el.routine.line}`;
       item.command = { command: "nautilus.logix.openRoutine", title: "Open", arguments: [el.routine, el.source] };
+      return item;
+    }
+    if (el.kind === "node") {
+      const item = new vscode.TreeItem(el.label, el.children.length ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None);
+      item.description = el.description;
+      item.tooltip = el.tooltip;
+      item.iconPath = new vscode.ThemeIcon(el.icon);
       return item;
     }
     const open = el.kind === "folder" || el.kind === "task" ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.Collapsed;
@@ -431,6 +444,11 @@ class RoutinePanels implements vscode.Disposable {
       }
       const model = aoi ? inInstance(res.value, aoi, inst?.served) : res.value;
       const { message, drawn } = modelMessage(r.type, model, title);
+      const outline = this.outlineOf(current);
+      if (outline) {
+        const show = vscode.workspace.getConfiguration("nautilus").get<boolean>("diagram.showDescriptions", true);
+        void panel.webview.postMessage({ type: "descriptions", descriptions: descriptionMap(outline, r.ref), show });
+      }
       void panel.webview.postMessage(message);
       return { ...drawn, ...(inst ? { instance: inst.label } : {}) };
     };
@@ -572,6 +590,60 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
         return pick ? panels.open(s, pick.routine) : undefined;
       }
     ),
+    // Find a tag by name, then where it is used. With a tag name (and a
+    // scope for a program's own tag): straight to its uses.
+    vscode.commands.registerCommand("nautilus.logix.findTag", async (tag?: string, scope?: string): Promise<TagRefs | undefined> => {
+      const doc = activeL5XDocument();
+      const s = doc ? sourceFor(doc) : tree.source;
+      if (!s) {
+        void showError("nautilus: open an .L5X file first");
+        return undefined;
+      }
+      if (tree.source !== s || !tree.outline) await tree.load(s);
+      const outline = tree.outline;
+      if (!outline) {
+        void showError(`nautilus: ${tree.error ?? "the L5X has no outline"}`);
+        return undefined;
+      }
+      if (!tag) {
+        const picks = tagPicks(outline);
+        if (!picks.length) {
+          void showError("nautilus: this L5X lists no tags (or the naut CLI predates tag listing: run nautilus: Install or Update the naut CLI)");
+          return undefined;
+        }
+        const chosen = await vscode.window.showQuickPick(picks, {
+          title: `Find Logix Tag — ${s.label}`,
+          placeHolder: "Type part of a tag name, type or program",
+          matchOnDescription: true,
+          matchOnDetail: true,
+        });
+        if (!chosen) return undefined;
+        tag = chosen.tag;
+        scope = chosen.scope;
+      }
+      const { l5x } = await s.read();
+      const res = await runGraph(refsArgs(tag, scope), l5x);
+      if (res.error) {
+        void showError(`nautilus: ${res.error}`);
+        return undefined;
+      }
+      const refs = res.value as TagRefs;
+      const routines = routinePicks(outline);
+      type UseItem = vscode.QuickPickItem & { ref?: string };
+      const items: UseItem[] = [];
+      for (const g of groupUses(refs.uses)) {
+        items.push({ label: g.routine, kind: vscode.QuickPickItemKind.Separator });
+        for (const u of g.uses) items.push({ label: u.where, description: u.text, ref: g.ref });
+      }
+      if (!items.length) items.push({ label: refsSummary(refs), description: "" });
+      const hit = await vscode.window.showQuickPick(items, {
+        title: `${tag}${scope ? " (" + scope.replace(/^Program:/, "") + ")" : ""} — ${refsSummary(refs)}`,
+        matchOnDescription: true,
+      });
+      const routine = hit?.ref ? routines.find((r) => r.routine.ref === hit.ref)?.routine : undefined;
+      if (routine) await panels.open(s, routine);
+      return refs;
+    }),
     // Read an AOI's routines in one instance's context: a picker, or (for
     // links and the end-to-end test) the instance's label.
     vscode.commands.registerCommand("nautilus.logix.pickInstance", (label?: string) => panels.pickInstance(label)),

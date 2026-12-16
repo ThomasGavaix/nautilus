@@ -211,6 +211,11 @@
         "icon": "$(go-to-file)"
       },
       {
+        "command": "nautilus.logix.findTag",
+        "title": "nautilus: Find Logix Tag…",
+        "icon": "$(search)"
+      },
+      {
         "command": "nautilus.logix.pickInstance",
         "title": "nautilus: Pick AOI Instance…",
         "icon": "$(symbol-class)"
@@ -448,6 +453,11 @@
           "command": "nautilus.logix.openRoutine",
           "when": "view == nautilusLogix",
           "group": "navigation@1"
+        },
+        {
+          "command": "nautilus.logix.findTag",
+          "when": "view == nautilusLogix",
+          "group": "navigation@2"
         },
         {
           "command": "nautilus.connect",
@@ -706,6 +716,10 @@
       "commandPalette": [
         {
           "command": "nautilus.logix.openRoutine",
+          "when": "!isWeb"
+        },
+        {
+          "command": "nautilus.logix.findTag",
           "when": "!isWeb"
         },
         {
