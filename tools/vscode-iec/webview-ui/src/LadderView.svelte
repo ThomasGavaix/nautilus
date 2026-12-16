@@ -11,7 +11,7 @@
 	// SVG), resolved at pointerup via elementFromPoint with a
 	// nearest-hotspot snap fallback.
 	import { isToggleKey, ldElementTag, tagContext } from './liveTag';
-	import { annotate, argIdents, operandValues, isNoAccess, NO_ACCESS, NO_ACCESS_FULL, offerType, useTypes, type Ann, type LdElement, type LdFbType, type LdModel, type LdRung, type RungStatus } from './ladder';
+	import { annotate, argIdents, operandValues, isNoAccess, NO_ACCESS, NO_ACCESS_FULL, offerType, rungKey, useTypes, type Ann, type LdElement, type LdFbType, type LdModel, type LdRung, type RungStatus } from './ladder';
 	import LdBlockPicker from './LdBlockPicker.svelte';
 	import { FB_TYPES } from './suggest';
 	import { layoutRung, rungMinWidth, fitArgs, assignLines, assignLineDy, L, OPERAND_LABEL_MAX, type LSpot, type LNode, type LBranch, type RungLayout } from './ladderLayout';
@@ -1249,7 +1249,7 @@
 		data-natural-w={naturalW}
 		onclick={() => (selected = null)}
 	>
-		{#each blocks as b (b.t === 'rung' ? 'r:' + b.x.r.name : b.t === 'pou' ? 'p:' + b.name : 'n:' + b.idx)}
+		{#each blocks as b (b.t === 'rung' ? 'r:' + rungKey(b.x.r) : b.t === 'pou' ? 'p:' + b.name : 'n:' + b.idx)}
 			{#if b.t === 'pou'}
 				<div class="pouhead" title="a FUNCTION_BLOCK written in ladder — callable from any language">
 					<!-- The monitor chip leads the heading: after the pin list it sat

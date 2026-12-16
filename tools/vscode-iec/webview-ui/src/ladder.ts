@@ -441,6 +441,13 @@ function diffSeries(base: LdElement[], head: LdElement[]): LdElement[] {
 	return out;
 }
 
+/** Identity of a rung across the whole model. A rung's name is only unique
+ * inside its routine (a Logix export numbers every routine's rungs from 0),
+ * so the keyed {#each} needs the owning POU too. */
+export function rungKey(r: Pick<LdRung, 'name' | 'pou'>): string {
+	return (r.pou ?? '') + '\u0000' + r.name;
+}
+
 /** Overlay base onto head: rungs are keyed by name (unique per program);
  * a rung present in both but different gets an ELEMENT-level overlay —
  * added/removed/changed marks on the individual contacts, coils, and

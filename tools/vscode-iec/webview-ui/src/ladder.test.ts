@@ -1,7 +1,7 @@
 /// <reference types="node" />
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { operandRefs, operandValues, argIdents, annotate, useTypes, offerType, type LdRung } from './ladder.ts';
+import { operandRefs, operandValues, argIdents, annotate, useTypes, offerType, rungKey, type LdRung } from './ladder.ts';
 
 test('argIdents: the right side of := and =>, never the pin names', () => {
 	assert.deepEqual(argIdents('Reset := ResetFaults, Run => MotorRun, Fault => P101_Fault'), ['ResetFaults', 'MotorRun', 'P101_Fault']);
@@ -135,4 +135,9 @@ test('operandRefs: a method call is no operand; a string keeps its $\' escape; T
 	assert.deepEqual(operandRefs('a.b(x)'), ['x']);
 	assert.deepEqual(operandRefs("'it$'s Fault', Gain"), ['Gain']);
 	assert.deepEqual(operandRefs('T#5S+Gain, T#-5S - Lag'), ['Gain', 'Lag']);
+});
+
+test('rungKey: same rung name in two routines keys differently', () => {
+	assert.notEqual(rungKey({ name: '0', pou: 'Prog/Main' }), rungKey({ name: '0', pou: 'Prog/Init' }));
+	assert.equal(rungKey({ name: '0' }), rungKey({ name: '0' }));
 });
