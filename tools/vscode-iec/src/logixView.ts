@@ -199,6 +199,10 @@ class OutlineTree implements vscode.TreeDataProvider<Item> {
       this.error = undefined;
     }
     this.source = source;
+    // Show the view at once, while a large export is read, instead of only
+    // when it is done: an outline that never arrives left it hidden.
+    void vscode.commands.executeCommand("setContext", "nautilus.logixOutline.active", !!source);
+    if (source && !this.outline && !this.error) this.changed.fire(undefined);
     let outline: Outline | undefined;
     let error: string | undefined;
     if (source) {
@@ -228,7 +232,7 @@ class OutlineTree implements vscode.TreeDataProvider<Item> {
       if (this.error) {
         return [{ kind: "folder", label: this.error, children: [], source }];
       }
-      return this.outline ? buildTree(this.outline).map((n) => ({ ...n, source })) : [];
+      return this.outline ? buildTree(this.outline).map((n) => ({ ...n, source })) : [{ kind: "folder", label: "Reading the project…", children: [], source }];
     }
     return el.kind === "routine" ? [] : el.children.map((n) => ({ ...n, source }));
   }
@@ -580,6 +584,15 @@ class RoutinePanels implements vscode.Disposable {
 }
 
 /** The L5X document in front of you: a text editor or the ladder editor. */
+/** The L5X in front of you, as a file: its editor, or its diagram tab. */
+function activeL5XUri(): vscode.Uri | undefined {
+  const ed = vscode.window.activeTextEditor?.document;
+  if (ed && isL5X(ed.uri.path)) return ed.uri;
+  const input = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+  if ((input instanceof vscode.TabInputText || input instanceof vscode.TabInputCustom) && isL5X(input.uri.path)) return input.uri;
+  return undefined;
+}
+
 function activeL5XDocument(): vscode.TextDocument | undefined {
   const ed = vscode.window.activeTextEditor?.document;
   if (ed && isL5X(ed.uri.path)) return ed;
@@ -627,19 +640,32 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
   };
   // Follow the L5X in front of you; keep the last one while you work in
   // something else (a routine panel, the Live Values view).
-  const follow = () => {
-    const doc = activeL5XDocument();
-    if (doc) {
-      const s = sourceFor(doc);
-      if (tree.source !== s) void tree.load(s);
+  const follow = async (): Promise<void> => {
+    const uri = activeL5XUri();
+    if (!uri) return;
+    // A diagram tab can be up before its document is known to the extension
+    // (a window restored with the L5X open): ask for it rather than wait for
+    // an event that may not come, which left the view empty.
+    let doc = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.toString() === uri.toString());
+    if (!doc) {
+      try {
+        doc = await vscode.workspace.openTextDocument(uri);
+      } catch {
+        return;
+      }
     }
+    const s = sourceFor(doc);
+    if (tree.source !== s) void tree.load(s);
   };
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider("nautilusLogix", tree),
     refsView,
     panels,
-    vscode.window.onDidChangeActiveTextEditor(follow),
-    vscode.window.tabGroups.onDidChangeTabs(follow),
+    vscode.window.onDidChangeActiveTextEditor(() => void follow()),
+    vscode.window.tabGroups.onDidChangeTabs(() => void follow()),
+    vscode.workspace.onDidOpenTextDocument((d) => {
+      if (isL5X(d.uri.path)) void follow();
+    }),
     vscode.workspace.onDidCloseTextDocument((doc) => {
       const s = sources.get(doc.uri.toString());
       if (!s) return;
@@ -648,7 +674,7 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
       if (tree.source !== s) return;
       // Fall back to another L5X still open, if there is one.
       const other = vscode.workspace.textDocuments.find((d) => !d.isClosed && d !== doc && isL5X(d.uri.path));
-      void tree.load(other ? sourceFor(other) : undefined);
+      void tree.load(other ? sourceFor(other) : undefined).then(() => follow());
     }),
     // From the tree: (routine, source). From the Command Palette: a
     // picker over the L5X in front of you. With a ref string ("Program:
@@ -785,5 +811,5 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
     vscode.commands.registerCommand("nautilus.logix.pickInstance", (label?: string) => panels.pickInstance(label)),
     { dispose: () => sources.forEach((s) => s.dispose()) }
   );
-  follow();
+  void follow();
 }
