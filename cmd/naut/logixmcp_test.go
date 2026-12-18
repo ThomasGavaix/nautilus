@@ -209,3 +209,52 @@ func TestCallsText(t *testing.T) {
 		t.Errorf("no call: %q", got)
 	}
 }
+
+// An alias is used where its target is, and its target where it is.
+func TestLogixMCPAliases(t *testing.T) {
+	const src = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RSLogix5000Content SchemaRevision="1.0" TargetName="M" TargetType="Controller" ContainsContext="true">
+<Controller Use="Target" Name="M">
+<Tags>
+<Tag Name="Panel" TagType="Base" DataType="DINT"/>
+<Tag Name="PanelStart" TagType="Alias" AliasFor="Panel.0"/>
+<Tag Name="PanelAlarm" TagType="Alias" AliasFor="Panel.Alarm.31"/>
+<Tag Name="ShortStart" TagType="Alias" AliasFor="PanelStart"/>
+<Tag Name="Unused" TagType="Alias" AliasFor="Panel.5"/>
+</Tags>
+<Programs><Program Name="P" MainRoutineName="Main"><Routines>
+<Routine Name="Main" Type="RLL"><RLLContent>
+<Rung Number="0" Type="N"><Text><![CDATA[XIC(PanelStart)OTE(Out);]]></Text></Rung>
+<Rung Number="1" Type="N"><Text><![CDATA[OTE(PanelAlarm);]]></Text></Rung>
+<Rung Number="2" Type="N"><Text><![CDATA[XIC(ShortStart)OTE(Out2);]]></Text></Rung>
+<Rung Number="3" Type="N"><Text><![CDATA[XIC(Panel.Run)OTE(Out3);]]></Text></Rung>
+</RLLContent></Routine>
+</Routines></Program></Programs>
+</Controller>
+</RSLogix5000Content>
+`
+	f, err := l5x.Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := tagUsesText(f, "nowhere.jsonl", "Panel", "", "")
+	for _, want := range []string{
+		"via alias PanelStart (-> Panel.0): 1 uses", "Program:P/Main rung 0 [read] (alias PanelStart)",
+		"via alias PanelAlarm (-> Panel.Alarm.31): 1 uses", "(alias PanelAlarm)",
+		"via alias ShortStart (-> PanelStart): 1 uses", // an alias of an alias
+		"aliases never used: Unused",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("tag: missing %q in\n%s", want, got)
+		}
+	}
+	// A member asked for keeps the aliases of that member only.
+	got = tagUsesText(f, "nowhere.jsonl", "Panel", "", "Alarm")
+	if !strings.Contains(got, "via alias PanelAlarm") || strings.Contains(got, "PanelStart (") {
+		t.Errorf("member Alarm:\n%s", got)
+	}
+	got = tagUsesText(f, "nowhere.jsonl", "ShortStart", "", "")
+	if !strings.Contains(got, "ShortStart is an alias of PanelStart: 1 uses of the target") {
+		t.Errorf("an alias points to its target:\n%s", got)
+	}
+}

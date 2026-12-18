@@ -96,6 +96,33 @@ func tagUsesText(f *l5x.File, journal, tag, scope, member string) string {
 			}
 			fmt.Fprintf(&b, "%s %s [%s]%s: %s\n", u.Ref, u.Where, u.Access, via, u.Full)
 		}
+		// What an alias of the tag (or of its member) stands for is used where
+		// the alias is; and an alias is used where its target is.
+		var idle []string
+		for _, h := range l5x.AliasUses(f, tag, sc, member) {
+			if len(h.Refs.Uses) == 0 {
+				idle = append(idle, h.Alias)
+				continue
+			}
+			total += len(h.Refs.Uses)
+			fmt.Fprintf(&b, "via alias %s (-> %s): %d uses\n", h.Alias, h.Target, len(h.Refs.Uses))
+			for _, u := range h.Refs.Uses {
+				writes = writes || strings.Contains(u.Access, "write") || u.Access == "?"
+				fmt.Fprintf(&b, "%s %s [%s] (alias %s): %s\n", u.Ref, u.Where, u.Access, h.Alias, u.Full)
+			}
+		}
+		if len(idle) > 0 {
+			fmt.Fprintf(&b, "aliases never used: %s\n", strings.Join(idle, ", "))
+		}
+		if base, tscope, path, ok := l5x.AliasTarget(f, tag, sc); ok {
+			t := l5x.TagReferencesMember(f, base, tscope, path)
+			total += len(t.Uses)
+			fmt.Fprintf(&b, "%s is an alias of %s%s: %d uses of the target\n", tag, base, path, len(t.Uses))
+			for _, u := range t.Uses {
+				writes = writes || u.Via == "" && (strings.Contains(u.Access, "write") || u.Access == "?")
+				fmt.Fprintf(&b, "%s %s [%s] (target %s): %s\n", u.Ref, u.Where, u.Access, base, u.Full)
+			}
+		}
 	}
 	if total == 0 {
 		h := ""
