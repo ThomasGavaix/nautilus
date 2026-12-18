@@ -45,6 +45,8 @@ import {
   stepIndex,
   accessIcon,
   writesTag,
+  markedName,
+  useText,
   parseOpenLink,
   openLinkUse,
   refsArgs,
@@ -162,9 +164,9 @@ class RefsTree implements vscode.TreeDataProvider<RefNode> {
     }
     const access = accessIcon(n.use.access);
     const item = new vscode.TreeItem(n.use.where, vscode.TreeItemCollapsibleState.None);
-    item.description = n.use.text;
+    item.description = useText(n.use);
     item.iconPath = new vscode.ThemeIcon(access.icon);
-    item.tooltip = new vscode.MarkdownString().appendText(`${access.label ? access.label + ": " : ""}${n.use.text}`);
+    item.tooltip = new vscode.MarkdownString().appendText(`${access.label ? access.label + ": " : ""}${useText(n.use)}`);
     item.command = { command: "nautilus.logix.goToUse", title: "Go to this use", arguments: [n.index] };
     return item;
   }
@@ -638,7 +640,7 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
     if (opened.error) return;
     const node = refsTree.uses[i];
     if (node) void Promise.resolve(refsView.reveal(node, { select: true, focus: false, expand: true })).catch(() => undefined);
-    await panels.reveal(found.s, routine, use, found.tag);
+    await panels.reveal(found.s, routine, use, markedName(use, found.tag));
     vscode.window.setStatusBarMessage(`${found.tag}: use ${i + 1} of ${found.uses.length}`, 3000);
   };
   const stepUse = async (delta: 1 | -1): Promise<void> => {

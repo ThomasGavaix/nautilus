@@ -429,6 +429,18 @@ export interface TagUse {
   line: number;
   routine: string; // "Program/Routine", for display
   access?: string; // read | write | read/write | ? | "" (a comment); absent from a naut that predates it
+  via?: string; // "alias X" or "target X": the use is of another name for the tag
+  name?: string; // what the code writes there when it is not the tag searched
+}
+
+/** What to mark in the diagram for a use: the name the code writes there. */
+export function markedName(u: TagUse, tag: string): string {
+  return u.name || tag;
+}
+
+/** The text of a use in a list: through which name, when not the tag's own. */
+export function useText(u: TagUse): string {
+  return u.via ? `(${u.via}) ${u.text}` : u.text;
 }
 
 export interface TagRefs {

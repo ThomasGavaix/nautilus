@@ -13,6 +13,8 @@ import {
   stepIndex,
   accessIcon,
   writesTag,
+  markedName,
+  useText,
   parseOpenLink,
   openLinkUse,
   refsArgs,
@@ -406,6 +408,15 @@ test("an open link names a routine and a place, and says what is wrong when it d
 test("writesTag keeps the uses that may change the tag", () => {
   const u = (access?: string) => ({ ref: "r", kind: "rung", where: "rung 1", text: "", line: 1, routine: "r", access });
   assert.deepEqual(["write", "read/write", "?", "read", "", undefined].map((a) => writesTag(u(a))), [true, true, true, false, false, false]);
+});
+
+test("a use through an alias is marked and listed under the name the code writes", () => {
+  const direct = { ref: "r", kind: "rung", where: "rung 1", text: "XIC(Panel)", line: 1, routine: "r" };
+  const alias = { ...direct, text: "XIC(Start)", via: "alias Start", name: "Start" };
+  assert.equal(markedName(direct, "Panel"), "Panel");
+  assert.equal(markedName(alias, "Panel"), "Start");
+  assert.equal(useText(direct), "XIC(Panel)");
+  assert.equal(useText(alias), "(alias Start) XIC(Start)");
 });
 
 test("stepIndex goes round the uses in both directions", () => {
