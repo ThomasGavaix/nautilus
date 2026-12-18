@@ -39,6 +39,7 @@
     "minVersion": "0.13.0"
   },
   "activationEvents": [
+    "onUri",
     "onLanguage:iec-st",
     "onLanguage:iec-fbd",
     "onLanguage:iec-ld",

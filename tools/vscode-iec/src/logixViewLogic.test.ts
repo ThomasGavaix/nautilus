@@ -12,6 +12,8 @@ import {
   groupUses,
   stepIndex,
   accessIcon,
+  parseOpenLink,
+  openLinkUse,
   refsArgs,
   refsSummary,
   tagPicks,
@@ -385,6 +387,19 @@ test("accessIcon says what a use does, and copes with a naut that gives no acces
   assert.equal(accessIcon("read/write").label, "reads and writes");
   assert.equal(accessIcon("").icon, "comment");
   assert.deepEqual(accessIcon(undefined), { icon: "circle-outline", label: "" });
+});
+
+test("an open link names a routine and a place, and says what is wrong when it does not", () => {
+  const ok = parseOpenLink("/open", "routine=AOI%3AMover%2FLogic&line=10&tag=ons_init&file=%2Fp%2Fa.L5X");
+  assert.deepEqual(ok, { file: "/p/a.L5X", routine: "AOI:Mover/Logic", where: "line 10", tag: "ons_init" });
+  assert.deepEqual(parseOpenLink("/open", "routine=Program:P/Lad&where=rung%203"), { file: undefined, routine: "Program:P/Lad", where: "rung 3", tag: undefined });
+  assert.equal((parseOpenLink("/open", "routine=Program:P/Lad") as { where?: string }).where, undefined);
+  assert.match((parseOpenLink("/open", "line=3") as { error: string }).error, /no routine/);
+  assert.match((parseOpenLink("/open", "routine=R&line=x") as { error: string }).error, /must be a number/);
+  assert.match((parseOpenLink("/open", "routine=R&where=cell%204") as { error: string }).error, /must start with/);
+  assert.match((parseOpenLink("/elsewhere", "routine=R") as { error: string }).error, /unknown link/);
+  assert.deepEqual(openLinkUse({ routine: "R", where: "step S[1]" }, "Program:P/R"), { ref: "Program:P/R", kind: "step", where: "step S[1]", text: "", line: 0, routine: "" });
+  assert.equal(openLinkUse({ routine: "R" }, "Program:P/R"), undefined);
 });
 
 test("stepIndex goes round the uses in both directions", () => {

@@ -496,6 +496,41 @@ export function accessIcon(access: string | undefined): { icon: string; label: s
   return { icon: "circle-outline", label: "" };
 }
 
+/** What a vscode://joyauto.vscode-iec/open link asks for: a routine of an
+ * L5X, and the place in it to select. `routine` is a ref ("AOI:Mover/Logic"),
+ * `file` the L5X (the one in front of you when absent), `line` a line of a
+ * structured text routine, or `where` any place a search names ("rung 3",
+ * "step S[1]", "transition T.0", "action A[2]"); `tag` is marked in it. */
+export interface OpenLink {
+  file?: string;
+  routine: string;
+  where?: string;
+  tag?: string;
+}
+
+export function parseOpenLink(path: string, query: string): OpenLink | { error: string } {
+  if (path !== "/open") return { error: `nautilus: unknown link ${path} (expected /open)` };
+  const q = new URLSearchParams(query);
+  const routine = q.get("routine")?.trim();
+  if (!routine) return { error: "nautilus: the link names no routine (routine=Program:Name/Routine)" };
+  let where = q.get("where")?.trim() || undefined;
+  const line = q.get("line")?.trim();
+  if (!where && line) {
+    if (!/^[1-9][0-9]*$/.test(line)) return { error: `nautilus: line must be a number, not ${line}` };
+    where = `line ${line}`;
+  }
+  if (where && !/^(rung|line|step|transition|action) /.test(where)) {
+    return { error: `nautilus: where must start with rung, line, step, transition or action, not "${where}"` };
+  }
+  return { file: q.get("file") || undefined, routine, where, tag: q.get("tag") || undefined };
+}
+
+/** The use a link points at, in the shape the reveal of a search result takes. */
+export function openLinkUse(link: OpenLink, ref: string): TagUse | undefined {
+  if (!link.where) return undefined;
+  return { ref, kind: link.where.split(" ")[0], where: link.where, text: "", line: 0, routine: "" };
+}
+
 /** The use after (1) or before (-1) the one shown, going round the list. */
 export function stepIndex(at: number, count: number, delta: 1 | -1): number {
   return (at + delta + count) % count;

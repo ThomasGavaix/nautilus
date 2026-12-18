@@ -44,6 +44,8 @@ import {
   groupUses,
   stepIndex,
   accessIcon,
+  parseOpenLink,
+  openLinkUse,
   refsArgs,
   refsSummary,
   tagPicks,
@@ -731,6 +733,41 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
       if (refs.uses.length) await goToUse(0);
       else await vscode.commands.executeCommand("nautilusLogixRefs.focus");
       return refs;
+    }),
+    // vscode://joyauto.vscode-iec/open?routine=AOI:Mover/Logic&line=10: open
+    // a routine of an L5X and select a place in it, from outside VS Code (an
+    // agent, a script, a link in a note).
+    vscode.window.registerUriHandler({
+      handleUri: async (uri) => {
+        const link = parseOpenLink(uri.path, uri.query);
+        if ("error" in link) {
+          void showError(link.error);
+          return;
+        }
+        let doc = activeL5XDocument();
+        if (link.file) {
+          try {
+            doc = await vscode.workspace.openTextDocument(vscode.Uri.file(link.file));
+          } catch {
+            void showError(`nautilus: cannot open ${link.file}`);
+            return;
+          }
+        }
+        const s = doc ? sourceFor(doc) : tree.source;
+        if (!s) {
+          void showError("nautilus: open an .L5X file first, or give file=");
+          return;
+        }
+        if (tree.source !== s || !tree.outline) await tree.load(s);
+        const routine = tree.outline && routinePicks(tree.outline).find((p) => p.routine.ref.toLowerCase() === link.routine.toLowerCase())?.routine;
+        if (!routine) {
+          void showError(`nautilus: ${s.label} has no routine ${link.routine}`);
+          return;
+        }
+        const opened = await panels.open(s, routine);
+        const use = openLinkUse(link, routine.ref);
+        if (!opened.error && use) await panels.reveal(s, routine, use, link.tag ?? "");
+      },
     }),
     vscode.commands.registerCommand("nautilus.logix.goToUse", (i: number) => goToUse(i)),
     vscode.commands.registerCommand("nautilus.logix.nextUse", () => stepUse(1)),
