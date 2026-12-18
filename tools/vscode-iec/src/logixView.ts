@@ -746,11 +746,19 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
         }
         let doc = activeL5XDocument();
         if (link.file) {
-          try {
-            doc = await vscode.workspace.openTextDocument(vscode.Uri.file(link.file));
-          } catch {
-            void showError(`nautilus: cannot open ${link.file}`);
-            return;
+          // An open document first (same path), so a file that only this window
+          // can reach is not looked for elsewhere; then the disk.
+          const want = link.file.replace(/\\/g, "/").toLowerCase();
+          doc = vscode.workspace.textDocuments.find((d) => !d.isClosed && d.uri.path.toLowerCase().endsWith(want.replace(/^[a-z]:/, "")));
+          if (!doc) {
+            const target = vscode.Uri.file(link.file);
+            try {
+              await vscode.workspace.fs.stat(target);
+              doc = await vscode.workspace.openTextDocument(target);
+            } catch {
+              void showError(`nautilus: ${link.file} is not on the machine of this VS Code window`);
+              return;
+            }
           }
         }
         const s = doc ? sourceFor(doc) : tree.source;
