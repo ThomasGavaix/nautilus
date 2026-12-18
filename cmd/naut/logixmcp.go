@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -43,15 +44,178 @@ var mcpTools = []mcpTool{
 	{"project", "The controller's structure: tasks, programs, every routine with its language, Add-On Instructions and I/O modules. Start here.", mcpSchema(nil)},
 	{"routine", "Routines as text: ladder rungs (with comments), structured text, or an SFC's steps, transitions and actions.", mcpSchema([]string{"ref"}, "ref", "the routine, e.g. \"Program:Main/MainRoutine\" as listed by project; several separated by commas")},
 	{"search_tags", "Find tags by part of their name or description.", mcpSchema([]string{"query"}, "query", "text to look for, case ignored")},
-	{"tag_uses", "Where a tag is used, each use marked read or write: ladder rungs, ST lines, SFC steps, transitions and actions, FBD elements.", mcpSchema([]string{"tag"}, "tag", "the tag's name", "scope", "\"Program:<name>\" for a program's own tag; omit for a controller tag")},
+	{"tag_uses", "Where a tag is used, each use marked read or write: ladder rungs, ST lines, SFC steps, transitions and actions, FBD elements. With member, only that member (uses of the whole tag, which reach it, are listed too). With scope \"AOI:<name>\", a parameter or local tag inside that Add-On Instruction.", mcpSchema([]string{"tag"}, "tag", "the tag's name", "scope", "\"Program:<name>\" for a program's own tag; \"AOI:<name>\" for a parameter or local tag of an Add-On Instruction; omit for a controller tag (or a program tag whose name is unique)", "member", "one member of the tag, e.g. \"really_done\", \"Result.fit_ok\" or \"[6].PRE\"")},
+	{"aoi", "An Add-On Instruction: its parameters (those listed in each call are starred), local tags, routines and instances, and every call with the tag bound to each parameter. Use it to link a parameter seen inside the logic to the controller tag behind it.", mcpSchema([]string{"name"}, "name", "the Add-On Instruction's name, as listed by project")},
 	{"tag", "One tag: type, description, member comments, data type members and the value saved in the export (timer and step presets included; not live).", mcpSchema([]string{"tag"}, "tag", "the tag's name", "scope", "\"Program:<name>\" for a program's own tag", "member", "part of the value, e.g. \"[6].PRE\"")},
 	{"search_code", "Find text in the code and rung comments, e.g. \"service_request := 9\" or \"MOV(35\".", mcpSchema([]string{"query"}, "query", "text to look for, case ignored")},
 	{"trace", "Follow a tag's value over several steps: what is computed from it (down) or what it is computed from (up). Works on whole tags.", mcpSchema([]string{"tag"}, "tag", "the tag's name", "scope", "\"Program:<name>\" for a program's own tag; omit for a controller tag", "direction", "\"down\" (default) or \"up\"", "depth", "steps to follow, 1 to 5, default 2")},
 	{"history", "What changed while `naut logix record` was running: a period, the moments around a time, or with no argument an overview.", mcpSchema(nil, "from", "start, \"10:02\", \"10:02:14.5\" or RFC 3339", "to", "end of the period", "at", "instead of from/to: a moment to look around", "seconds", "half width around at, default 5", "tag", "only these: parts of names or globs, comma-separated")},
+	{"values", "Current values read from the running controller (`naut logix serve`): names or globs, comma separated, e.g. \"R062_Exch_PC_PLC.service_request\" for a member, \"R062_Exch_PC_PLC\" for a whole structure or \"*Take_Photo*.X\". Needs a controller at --source.", mcpSchema([]string{"tags"}, "tags", "tag names, members or globs, comma separated; a program tag is found without its program prefix")},
+	{"sfc", "An SFC routine as a state machine: for each step what it runs, what enters and leaves it and under which condition. With a controller reachable, the active steps and for how long, and for each transition that does not fire what holds its condition.", mcpSchema([]string{"ref"}, "ref", "the SFC routine, e.g. \"Program:Main/Sequence\" as listed by project")},
 	{"calls", "Which routines call which with JSR; with ref, only that routine's callers and callees.", mcpSchema(nil, "ref", "optional routine, as listed by project")},
 }
 
-func mcpCall(f *l5x.File, journal, name string, args map[string]string) (string, error) {
+// tagUsesText answers tag_uses. Without a scope a name that is only a
+// program's own tag is searched in each program that has it, and a name that
+// is no tag at all says what it is.
+func tagUsesText(f *l5x.File, journal, tag, scope, member string) string {
+	scopes := []string{scope}
+	if scope == "" {
+		if ps := programsWithTag(f, tag); len(ps) > 0 && !hasControllerTag(f, tag) {
+			scopes = scopes[:0]
+			for _, p := range ps {
+				scopes = append(scopes, "Program:"+p)
+			}
+		}
+	}
+	var b strings.Builder
+	total := 0
+	writes := false
+	for _, sc := range scopes {
+		r := l5x.TagReferencesMember(f, tag, sc, member)
+		total += len(r.Uses)
+		for _, u := range r.Uses {
+			// A write is certain when the member itself is written; the whole
+			// tag passed to an instruction only may be.
+			writes = writes || u.Via == "" && (strings.Contains(u.Access, "write") || u.Access == "?")
+		}
+		if len(scopes) > 1 {
+			fmt.Fprintf(&b, "%s: ", sc)
+		}
+		fmt.Fprintf(&b, "%d uses", len(r.Uses))
+		if r.Truncated {
+			b.WriteString(", list cut short")
+		}
+		b.WriteString("\n")
+		for _, u := range r.Uses {
+			via := ""
+			if u.Via != "" {
+				via = " (" + u.Via + ")"
+			}
+			fmt.Fprintf(&b, "%s %s [%s]%s: %s\n", u.Ref, u.Where, u.Access, via, u.Full)
+		}
+	}
+	if total == 0 {
+		h := ""
+		if aoi, ok := strings.CutPrefix(scope, "AOI:"); ok {
+			h = l5x.AOIScopeHint(f, aoi, tag)
+		} else {
+			h = l5x.UnknownTagHint(f, tag)
+		}
+		if h != "" {
+			b.WriteString(h + "\n")
+		}
+	}
+	if !writes {
+		b.WriteString(externalWriteNote(f, journal, tag, member))
+	}
+	return b.String()
+}
+
+// externalWriteNote says when the journal saw the tag change while the code
+// has no write to it: something outside the logic writes it (the PC over
+// EtherNet/IP, an HMI, a module, or an instruction whose body is not in the
+// export).
+func externalWriteNote(f *l5x.File, journal, tag, member string) string {
+	file, err := os.Open(journal)
+	if err != nil {
+		return ""
+	}
+	defer file.Close()
+	prefixes := []string{strings.ToLower(tag)}
+	for _, p := range f.Controller.Programs {
+		prefixes = append(prefixes, strings.ToLower(p.Name+"_"+tag))
+	}
+	member = strings.TrimPrefix(strings.TrimSpace(member), ".")
+	count := map[string]int{}
+	var first, last string
+	sc := bufio.NewScanner(file)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		var e struct {
+			T    string   `json:"t"`
+			Tag  string   `json:"tag"`
+			From *float64 `json:"from"`
+		}
+		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Tag == "" || e.From == nil {
+			continue
+		}
+		leaf := strings.ToLower(e.Tag)
+		for _, p := range prefixes {
+			rest, ok := strings.CutPrefix(leaf, p)
+			if !ok || (rest != "" && rest[0] != '.' && rest[0] != '[') {
+				continue
+			}
+			if member != "" && !strings.HasPrefix(strings.TrimPrefix(rest, "."), strings.ToLower(member)) && !strings.HasPrefix(rest, strings.ToLower(member)) {
+				continue
+			}
+			count[e.Tag]++
+			if first == "" || e.T < first {
+				first = e.T
+			}
+			if e.T > last {
+				last = e.T
+			}
+			break
+		}
+	}
+	if len(count) == 0 {
+		return ""
+	}
+	type kv struct {
+		n string
+		c int
+	}
+	var all []kv
+	total := 0
+	for n, c := range count {
+		all = append(all, kv{n, c})
+		total += c
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].c > all[j].c || all[i].c == all[j].c && all[i].n < all[j].n })
+	var top []string
+	for i, x := range all {
+		if i == 5 {
+			break
+		}
+		top = append(top, fmt.Sprintf("%s (%d)", x.n, x.c))
+	}
+	return fmt.Sprintf("no direct write in the code, yet the journal saw it change %d times (%s to %s): %s. Something outside writes it: the PC, an HMI, a module, or an instruction whose body is not in the export.\n",
+		total, clock(first), clock(last), strings.Join(top, ", "))
+}
+
+// clock is the time of day of an RFC 3339 stamp.
+func clock(t string) string {
+	if len(t) >= 19 {
+		return t[11:19]
+	}
+	return t
+}
+
+func hasControllerTag(f *l5x.File, name string) bool {
+	for _, t := range f.Controller.Tags {
+		if strings.EqualFold(t.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// programsWithTag lists the programs that declare a tag of that name.
+func programsWithTag(f *l5x.File, name string) []string {
+	var out []string
+	for _, p := range f.Controller.Programs {
+		for _, t := range p.Tags {
+			if strings.EqualFold(t.Name, name) {
+				out = append(out, p.Name)
+				break
+			}
+		}
+	}
+	return out
+}
+
+func mcpCall(f *l5x.File, journal string, live *liveSource, name string, args map[string]string) (string, error) {
 	switch name {
 	case "history":
 		file, err := os.Open(journal)
@@ -107,21 +271,32 @@ func mcpCall(f *l5x.File, journal, name string, args map[string]string) (string,
 			fmt.Fprintf(&b, "%s : %s (%s) %s\n", h.Name, kind, scope, h.Description)
 		}
 		return b.String(), nil
+	case "values":
+		if args["tags"] == "" {
+			return "", fmt.Errorf("tags is required")
+		}
+		st, err := live.read()
+		if err != nil {
+			return "", err
+		}
+		return liveValuesText(f, st, args["tags"]), nil
+	case "sfc":
+		var lookup l5x.Lookup
+		note := ""
+		if st, err := live.read(); err == nil {
+			lookup = st.lookup
+		} else {
+			note = "(" + err.Error() + ")\n"
+		}
+		text, err := l5x.SFCText(f, args["ref"], lookup)
+		return note + text, err
+	case "aoi":
+		return l5x.AOIText(f, args["name"])
 	case "tag_uses":
 		if args["tag"] == "" {
 			return "", fmt.Errorf("tag is required")
 		}
-		r := l5x.TagReferences(f, args["tag"], args["scope"])
-		var b strings.Builder
-		fmt.Fprintf(&b, "%d uses", len(r.Uses))
-		if r.Truncated {
-			b.WriteString(", list cut short")
-		}
-		b.WriteString("\n")
-		for _, u := range r.Uses {
-			fmt.Fprintf(&b, "%s %s [%s]: %s\n", u.Ref, u.Where, u.Access, u.Full)
-		}
-		return b.String(), nil
+		return tagUsesText(f, journal, args["tag"], args["scope"], args["member"]), nil
 	case "calls":
 		ref := args["ref"]
 		var out []string
@@ -140,7 +315,7 @@ func mcpCall(f *l5x.File, journal, name string, args map[string]string) (string,
 }
 
 // serveMCP answers newline-delimited JSON-RPC messages until in ends.
-func serveMCP(in io.Reader, out io.Writer, f *l5x.File, journal string) error {
+func serveMCP(in io.Reader, out io.Writer, f *l5x.File, journal string, live *liveSource) error {
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(out)
@@ -185,7 +360,7 @@ func serveMCP(in io.Reader, out io.Writer, f *l5x.File, journal string) error {
 			for k, v := range req.Params.Arguments {
 				args[k] = fmt.Sprint(v)
 			}
-			text, err := mcpCall(f, journal, req.Params.Name, args)
+			text, err := mcpCall(f, journal, live, req.Params.Name, args)
 			if err != nil {
 				text = err.Error()
 			}
@@ -204,21 +379,30 @@ func serveMCP(in io.Reader, out io.Writer, f *l5x.File, journal string) error {
 }
 
 func runLogixMCP(args []string) int {
-	if len(args) < 1 || len(args) > 2 {
-		fmt.Fprintln(os.Stderr, "usage: naut logix mcp <file.L5X> [changes.jsonl]")
+	fs := flag.NewFlagSet("logix mcp", flag.ContinueOnError)
+	source := fs.String("source", "http://localhost:8080", "controller base URL for the values and sfc tools (`naut logix serve`)")
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "usage: naut logix mcp [--source URL] <file.L5X> [changes.jsonl]")
+	}
+	if err := fs.Parse(args); err != nil {
 		return 2
 	}
-	f, err := l5x.ParseFile(args[0])
+	rest := fs.Args()
+	if len(rest) < 1 || len(rest) > 2 {
+		fs.Usage()
+		return 2
+	}
+	f, err := l5x.ParseFile(rest[0])
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "naut logix mcp:", err)
 		return 1
 	}
 	// The journal `naut logix record` writes, by default beside the export.
-	journal := filepath.Join(filepath.Dir(args[0]), "changes.jsonl")
-	if len(args) == 2 {
-		journal = args[1]
+	journal := filepath.Join(filepath.Dir(rest[0]), "changes.jsonl")
+	if len(rest) == 2 {
+		journal = rest[1]
 	}
-	if err := serveMCP(os.Stdin, os.Stdout, f, journal); err != nil {
+	if err := serveMCP(os.Stdin, os.Stdout, f, journal, newLiveSource(*source)); err != nil {
 		fmt.Fprintln(os.Stderr, "naut logix mcp:", err)
 		return 1
 	}

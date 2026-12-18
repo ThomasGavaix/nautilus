@@ -3,6 +3,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -48,7 +53,7 @@ func TestLogixMCPSession(t *testing.T) {
 		`{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"trace","arguments":{"tag":"Level","depth":3}}}`,
 	}, "\n")
 	var out bytes.Buffer
-	if err := serveMCP(strings.NewReader(in), &out, f, "nowhere.jsonl"); err != nil {
+	if err := serveMCP(strings.NewReader(in), &out, f, "nowhere.jsonl", newLiveSource("http://127.0.0.1:1")); err != nil {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
@@ -74,5 +79,115 @@ func TestLogixMCPSession(t *testing.T) {
 				t.Errorf("answer %d is missing %q: %s", i+1, w, lines[i])
 			}
 		}
+	}
+}
+
+// The values and sfc tools read a running controller: a program tag is
+// found without its program prefix, and an SFC says which step is active
+// and what holds its transition. With no controller they say so.
+func TestLogixMCPLive(t *testing.T) {
+	const src = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RSLogix5000Content SchemaRevision="1.0" TargetName="M" TargetType="Controller" ContainsContext="true">
+<Controller Use="Target" Name="M">
+<Programs><Program Name="Pgm" MainRoutineName="Seq"><Routines>
+<Routine Name="Seq" Type="SFC"><SFCContent>
+<Step ID="0" Operand="S[0]" InitialStep="true"/>
+<Step ID="1" Operand="S[1]" InitialStep="false"/>
+<Transition ID="2" Operand="T.0"><Condition><STContent><Line Number="0">Ready &amp; Level &gt; 5</Line></STContent></Condition></Transition>
+<DirectedLink FromID="0" ToID="2"/>
+<DirectedLink FromID="2" ToID="1"/>
+</SFCContent></Routine>
+</Routines></Program></Programs>
+</Controller>
+</RSLogix5000Content>
+`
+	f, err := l5x.Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/state" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"tags":{"Pgm_S":[{"X":true,"T":4200},{"X":false,"T":0}],"Pgm_Ready":true,"Pgm_Level":3.5,"Pgm_Exch":{"done":false,"id":7},"Plant":12},"quality":{"Pgm_Level":"uncertain"}}`)
+	}))
+	defer srv.Close()
+	live := newLiveSource(srv.URL)
+
+	got, err := mcpCall(f, "", live, "values", map[string]string{"tags": "Exch, Level, Plant, Nope, *Ready"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Pgm_Exch.done = 0", "Pgm_Exch.id = 7", "Pgm_Level = 3.5 (quality not good", "Plant = 12", "Pgm_Ready = 1", "nothing found for: Nope"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("values: missing %q in\n%s", want, got)
+		}
+	}
+
+	got, err = mcpCall(f, "", live, "sfc", map[string]string{"ref": "Program:Pgm/Seq"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"live: 1 active", "S[0] (initial)  ACTIVE for 4.2 s", "false, held by Level > 5 [Level=3.5]"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("sfc: missing %q in\n%s", want, got)
+		}
+	}
+
+	down := newLiveSource("http://127.0.0.1:1")
+	if _, err := mcpCall(f, "", down, "values", map[string]string{"tags": "Level"}); err == nil || !strings.Contains(err.Error(), "no controller answers") {
+		t.Errorf("values without a controller: %v", err)
+	}
+	got, err = mcpCall(f, "", down, "sfc", map[string]string{"ref": "Program:Pgm/Seq"})
+	if err != nil || !strings.Contains(got, "no controller answers") || !strings.Contains(got, "S[0] (initial)") {
+		t.Errorf("sfc without a controller still reads the chart: %v\n%s", err, got)
+	}
+}
+
+// A tag that changes in the journal while no code writes it is written from
+// outside; one the code writes needs no note.
+func TestLogixMCPExternalWriter(t *testing.T) {
+	const src = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RSLogix5000Content SchemaRevision="1.0" TargetName="M" TargetType="Controller" ContainsContext="true">
+<Controller Use="Target" Name="M">
+<Tags><Tag Name="Local" TagType="Base" DataType="DINT"/></Tags>
+<Programs><Program Name="Pgm" MainRoutineName="Main"><Tags><Tag Name="Exch" TagType="Base" DataType="DINT"/></Tags><Routines>
+<Routine Name="Main" Type="RLL"><RLLContent>
+<Rung Number="0" Type="N"><Text><![CDATA[XIC(Exch.done)OTE(Local);]]></Text></Rung>
+<Rung Number="1" Type="N"><Text><![CDATA[MOV(1,Local);]]></Text></Rung>
+</RLLContent></Routine>
+</Routines></Program></Programs>
+</Controller>
+</RSLogix5000Content>
+`
+	f, err := l5x.Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := filepath.Join(t.TempDir(), "changes.jsonl")
+	lines := []string{
+		`{"t":"2026-12-16T10:00:00+01:00","note":"recording started"}`,
+		`{"t":"2026-12-16T10:00:01+01:00","tag":"Pgm_Exch.done","v":1}`,
+		`{"t":"2026-12-16T10:00:02+01:00","tag":"Pgm_Exch.done","from":1,"v":0}`,
+		`{"t":"2026-12-16T10:00:05+01:00","tag":"Pgm_Exch.done","from":0,"v":1}`,
+		`{"t":"2026-12-16T10:00:06+01:00","tag":"Pgm_Exch.other","from":0,"v":1}`,
+		`{"t":"2026-12-16T10:00:07+01:00","tag":"Local","from":0,"v":1}`,
+	}
+	if err := os.WriteFile(journal, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := tagUsesText(f, journal, "Exch", "", "done")
+	if !strings.Contains(got, "no direct write in the code, yet the journal saw it change 2 times (10:00:02 to 10:00:05): Pgm_Exch.done (2)") {
+		t.Errorf("member note:\n%s", got)
+	}
+	if got := tagUsesText(f, journal, "Exch", "", ""); !strings.Contains(got, "change 3 times") {
+		t.Errorf("whole tag note:\n%s", got)
+	}
+	if got := tagUsesText(f, journal, "Local", "", ""); strings.Contains(got, "no direct write in the code") {
+		t.Errorf("a tag the code writes needs no note:\n%s", got)
+	}
+	if got := tagUsesText(f, "nowhere.jsonl", "Exch", "", "done"); strings.Contains(got, "journal") {
+		t.Errorf("no journal, no note:\n%s", got)
 	}
 }
