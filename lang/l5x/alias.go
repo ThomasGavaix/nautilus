@@ -1,6 +1,7 @@
 package l5x
 
 import (
+	"sort"
 	"strings"
 )
 
@@ -130,4 +131,38 @@ func AliasTarget(f *File, name, scope string) (base, tscope, path string, ok boo
 		}
 	}
 	return base, tscope, path, true
+}
+
+// TagReferencesAll is TagReferences with the uses through aliases: those of
+// the aliases of the tag (Via "alias X", Name X) and, for an alias, those of
+// its target (Via "target X"). Uses are grouped by routine, direct ones first.
+func TagReferencesAll(f *File, name, scope string) TagRefs {
+	out := TagReferences(f, name, scope)
+	add := func(refs TagRefs, via, as string) {
+		for _, u := range refs.Uses {
+			if len(out.Uses) >= maxTagUses {
+				out.Truncated = true
+				return
+			}
+			u.Via, u.Name = via, as
+			out.Uses = append(out.Uses, u)
+		}
+		out.Truncated = out.Truncated || refs.Truncated
+	}
+	for _, h := range AliasUses(f, name, scope, "") {
+		add(h.Refs, "alias "+h.Alias, h.Alias)
+	}
+	if base, tscope, path, ok := AliasTarget(f, name, scope); ok {
+		add(TagReferencesMember(f, base, tscope, path), "target "+base+path, base)
+	}
+	// One heading per routine: a routine's uses together, in the order the
+	// routines were first met.
+	first := map[string]int{}
+	for i, u := range out.Uses {
+		if _, ok := first[u.Ref]; !ok {
+			first[u.Ref] = i
+		}
+	}
+	sort.SliceStable(out.Uses, func(i, j int) bool { return first[out.Uses[i].Ref] < first[out.Uses[j].Ref] })
+	return out
 }

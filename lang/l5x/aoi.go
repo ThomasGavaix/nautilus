@@ -19,6 +19,10 @@ type AOICall struct {
 	Where    string   // "rung 0", "line 4", "action A[1]"
 	Instance string   // the instance tag, the first argument
 	Args     []string // the others, as written
+	// Bound is what a call from a function block diagram has instead of
+	// Args: each pin of the instruction with what is wired to it, by the
+	// pin's name as the diagram writes it.
+	Bound map[string]string
 }
 
 var remoteBack = regexp.MustCompile(regexp.QuoteMeta(remoteMark) + `([A-Za-z0-9_]+)` + regexp.QuoteMeta(remoteSep) + `([A-Za-z0-9_]+)`)
@@ -89,6 +93,8 @@ func aoiCalls(f *File, name string) []AOICall {
 	}
 	for _, o := range allRoutines(f, true) {
 		switch o.r.Type {
+		case "FBD":
+			out = append(out, fbdCalls(o, name)...)
 		case "RLL":
 			for _, ru := range o.r.Rungs {
 				terms, err := ParseRung(encodeRemote(ru.Text))
@@ -116,6 +122,63 @@ func aoiCalls(f *File, name string) []AOICall {
 					stCalls(o, a.Body, "action "+a.Name+" ")
 				}
 			}
+		}
+	}
+	return out
+}
+
+// fbdCalls finds the calls of the Add-On Instruction in a function block
+// diagram, with what is wired to each pin: a tag by an input or output
+// reference, a connector by its name, another block by its output pin.
+func fbdCalls(o owned, name string) []AOICall {
+	body, err := ParseFBD(o.r)
+	if err != nil {
+		return nil
+	}
+	var out []AOICall
+	for _, sh := range body.Sheets {
+		el := map[string]FBDElement{}
+		for _, e := range sh.Elements {
+			el[e.ID] = e
+		}
+		// what stands for the other end of a wire
+		other := func(id, pin string) string {
+			e := el[id]
+			switch e.Kind {
+			case "IRef", "ORef":
+				return decodeRemote(e.Operand)
+			case "ICon", "OCon":
+				return "connector " + e.Name
+			case "AddOnInstruction":
+				return decodeRemote(e.Operand) + "." + pin
+			case "JSR":
+				return "JSR " + e.Routine
+			}
+			if e.Type != "" {
+				return e.Type + " " + pin
+			}
+			return e.Kind + " " + id
+		}
+		for _, e := range sh.Elements {
+			if e.Kind != "AddOnInstruction" || !strings.EqualFold(e.Name, name) {
+				continue
+			}
+			c := AOICall{Ref: o.scope + "/" + o.r.Name, Routine: o.owner + "/" + o.r.Name, Where: "sheet " + strconv.Itoa(sh.Number),
+				Instance: decodeRemote(e.Operand), Bound: map[string]string{}}
+			for _, w := range sh.Wires {
+				switch {
+				case w.ToID == e.ID && w.ToParam != "":
+					c.Bound[strings.ToLower(w.ToParam)] = other(w.FromID, w.FromParam)
+				case w.FromID == e.ID && w.FromParam != "":
+					c.Bound[strings.ToLower(w.FromParam)] = other(w.ToID, w.ToParam)
+				}
+			}
+			for _, pin := range e.VisiblePins {
+				if _, ok := c.Bound[strings.ToLower(pin)]; !ok {
+					c.Bound[strings.ToLower(pin)] = ""
+				}
+			}
+			out = append(out, c)
 		}
 	}
 	return out
@@ -208,11 +271,29 @@ func AOIText(f *File, name string) (string, error) {
 	calls := aoiCalls(f, a.Name)
 	fmt.Fprintf(&b, "\n%d calls", len(calls))
 	if len(calls) == 0 {
-		b.WriteString(" (an instance may also be called from a function block diagram, which is not searched)")
+		b.WriteString(" (searched in ladder, structured text, SFC actions and function block diagrams)")
 	}
 	b.WriteString("\n")
 	for _, c := range calls {
 		fmt.Fprintf(&b, "\n%s %s\n  instance %s\n", c.Ref, c.Where, c.Instance)
+		if c.Bound != nil {
+			unbound := []string{}
+			for _, p := range a.Parameters {
+				v, ok := c.Bound[strings.ToLower(p.Name)]
+				switch {
+				case !ok:
+					continue
+				case v == "":
+					unbound = append(unbound, p.Name)
+				default:
+					fmt.Fprintf(&b, "  %s (%s) = %s\n", p.Name, p.Usage, v)
+				}
+			}
+			if len(unbound) > 0 {
+				fmt.Fprintf(&b, "  not wired: %s\n", strings.Join(unbound, ", "))
+			}
+			continue
+		}
 		for i, arg := range c.Args {
 			if i < len(required) {
 				p := required[i]

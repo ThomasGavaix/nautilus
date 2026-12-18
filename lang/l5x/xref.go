@@ -27,7 +27,10 @@ type TagUse struct {
 	Access string `json:"access,omitempty"`
 	// Via is "whole tag" when a member was asked for and the use is of the
 	// whole tag, which reaches the member without naming it.
-	Via  string `json:"via,omitempty"`
+	Via string `json:"via,omitempty"`
+	// Name is the name the code uses here when it is not the one searched:
+	// an alias of the tag, or the target of an alias.
+	Name string `json:"name,omitempty"`
 	Full string `json:"-"` // Text without the clip
 }
 

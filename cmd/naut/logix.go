@@ -615,7 +615,7 @@ func runLogixGraph(args []string) int {
 		return 0
 	}
 	if *refs != "" {
-		_ = enc.Encode(l5x.TagReferences(f, *refs, *scope))
+		_ = enc.Encode(l5x.TagReferencesAll(f, *refs, *scope))
 		return 0
 	}
 	routine := ""

@@ -178,3 +178,93 @@ func TestAOIScopeHint(t *testing.T) {
 		t.Errorf("hint = %q", h)
 	}
 }
+
+func TestTagReferencesAll(t *testing.T) {
+	const src = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RSLogix5000Content SchemaRevision="1.0" TargetName="Al" TargetType="Controller" ContainsContext="true">
+<Controller Use="Target" Name="Al">
+<Tags>
+<Tag Name="Panel" TagType="Base" DataType="DINT"/>
+<Tag Name="Start" TagType="Alias" AliasFor="Panel.0"/>
+</Tags>
+<Programs><Program Name="P" MainRoutineName="A"><Routines>
+<Routine Name="A" Type="RLL"><RLLContent>
+<Rung Number="0" Type="N"><Text><![CDATA[XIC(Panel.1)OTE(O1);]]></Text></Rung>
+<Rung Number="1" Type="N"><Text><![CDATA[XIC(Start)OTE(O2);]]></Text></Rung>
+</RLLContent></Routine>
+<Routine Name="B" Type="RLL"><RLLContent>
+<Rung Number="0" Type="N"><Text><![CDATA[XIC(Start)OTE(O3);]]></Text></Rung>
+<Rung Number="1" Type="N"><Text><![CDATA[OTL(Panel);]]></Text></Rung>
+</RLLContent></Routine>
+</Routines></Program></Programs>
+</Controller>
+</RSLogix5000Content>
+`
+	f, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, u := range TagReferencesAll(f, "Panel", "").Uses {
+		got = append(got, strings.Join([]string{u.Routine, u.Where, u.Via, u.Name}, "|"))
+	}
+	want := []string{"P/A|rung 0||", "P/A|rung 1|alias Start|Start", "P/B|rung 1||", "P/B|rung 0|alias Start|Start"}
+	if strings.Join(got, ";") != strings.Join(want, ";") {
+		t.Errorf("tag with an alias\n got %q\nwant %q", got, want)
+	}
+	got = nil
+	for _, u := range TagReferencesAll(f, "Start", "").Uses {
+		got = append(got, strings.Join([]string{u.Routine, u.Where, u.Via}, "|"))
+	}
+	// Panel.1 is another bit than Panel.0; the whole-tag OTL(Panel) reaches it.
+	want = []string{"P/A|rung 1|", "P/B|rung 0|", "P/B|rung 1|target Panel.0"}
+	if strings.Join(got, ";") != strings.Join(want, ";") {
+		t.Errorf("alias with its target\n got %q\nwant %q", got, want)
+	}
+}
+
+// A call from a function block diagram: the pins and what is wired to them.
+func TestAOICallFromFBD(t *testing.T) {
+	const src = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RSLogix5000Content SchemaRevision="1.0" TargetName="Fb" TargetType="Controller" ContainsContext="true">
+<Controller Use="Target" Name="Fb">
+<AddOnInstructionDefinitions>
+<AddOnInstructionDefinition Name="Gate" Revision="1.0">
+<Parameters>
+<Parameter Name="EnableIn" TagType="Base" DataType="BOOL" Usage="Input" Required="false" Visible="false"/>
+<Parameter Name="In" TagType="Base" DataType="BOOL" Usage="Input" Required="true" Visible="true"/>
+<Parameter Name="Hold" TagType="Base" DataType="BOOL" Usage="Input" Required="false" Visible="true"/>
+<Parameter Name="Out" TagType="Base" DataType="BOOL" Usage="Output" Required="false" Visible="true"/>
+</Parameters>
+<Routines/>
+</AddOnInstructionDefinition>
+</AddOnInstructionDefinitions>
+<Tags><Tag Name="G1" TagType="Base" DataType="Gate"/></Tags>
+<Programs><Program Name="P" MainRoutineName="Wire"><Routines>
+<Routine Name="Wire" Type="FBD"><FBDContent SheetSize="Letter - 8.5 x 11 in" SheetOrientation="Landscape">
+<Sheet Number="1">
+<IRef ID="0" X="40" Y="40" Operand="Start" HideDesc="false"/>
+<AddOnInstruction Name="Gate" ID="1" X="140" Y="40" Operand="G1" VisiblePins="In Hold Out" HideDesc="false"/>
+<ORef ID="2" X="340" Y="40" Operand="Lamp" HideDesc="false"/>
+<Wire FromID="0" ToID="1" ToParam="in"/>
+<Wire FromID="1" FromParam="OUT" ToID="2"/>
+</Sheet>
+</FBDContent></Routine>
+</Routines></Program></Programs>
+</Controller>
+</RSLogix5000Content>
+`
+	f, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := AOIText(f, "Gate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"1 calls", "Program:P/Wire sheet 1\n  instance G1\n  In (Input) = Start\n", "Out (Output) = Lamp", "not wired: Hold"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in\n%s", want, text)
+		}
+	}
+}
