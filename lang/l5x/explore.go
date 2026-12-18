@@ -78,8 +78,13 @@ func RoutineText(f *File, ref string) (string, error) {
 			}
 		}
 		b.WriteString("\nTransitions\n")
+		conds := sfcConditions(o)
 		for _, t := range m.Trans {
-			fmt.Fprintf(&b, "  %s: %s -> %s when %s\n", t.Name, strings.Join(t.From, "+"), strings.Join(t.To, "+"), t.Cond)
+			cond, ok := conds[t.Name]
+			if !ok {
+				cond = t.Cond
+			}
+			fmt.Fprintf(&b, "  %s: %s -> %s when %s\n", t.Name, strings.Join(t.From, "+"), strings.Join(t.To, "+"), conditionText(cond))
 		}
 		b.WriteString("\nActions\n")
 		for _, a := range m.Actions {
