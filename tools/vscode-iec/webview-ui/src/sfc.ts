@@ -50,6 +50,8 @@ export type SfcComment = { line: number; endLine: number; text: string; at?: str
 
 export type SfcModel = {
 	name: string;
+	/** A Logix chart's program ("Program:Main"); unset for nautilus source. */
+	scope?: string;
 	vars?: SfcVar[];
 	/** The project manifest's tags (`naut sfc graph - <file>`): in scope in
 	 * the chart without a declaration (#177/#210). */

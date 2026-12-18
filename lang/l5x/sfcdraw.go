@@ -92,7 +92,7 @@ func drawSFC(o owned) (*sfc.Model, error) {
 	if err := xml.Unmarshal(o.r.Raw, &c); err != nil {
 		return nil, fmt.Errorf("l5x: %s/%s: %w", o.owner, o.r.Name, err)
 	}
-	m := &sfc.Model{Name: o.r.Name, Steps: []sfc.GStep{}, Trans: []sfc.GTransition{}}
+	m := &sfc.Model{Name: o.r.Name, Scope: o.scope, Steps: []sfc.GStep{}, Trans: []sfc.GTransition{}}
 
 	stepName := map[string]string{}
 	for _, s := range c.Steps {

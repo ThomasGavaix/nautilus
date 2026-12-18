@@ -30,6 +30,9 @@ import (
 // Model is the JSON `naut sfc graph` emits.
 type Model struct {
 	Name     string        `json:"name"`
+	// Scope is where a step's name resolves, for a chart read from another
+	// tool's export ("Program:Main"); "" for nautilus source.
+	Scope    string        `json:"scope,omitempty"`
 	Vars     []VarDecl     `json:"vars,omitempty"`
 	Steps    []GStep       `json:"steps"`
 	Trans    []GTransition `json:"trans"`

@@ -132,7 +132,9 @@
 	const showVal = $derived(showLive && live.enabled && live.fresh);
 	function stepActive(name: string): boolean | undefined {
 		if (!showVal) return undefined;
-		const v = liveValue(`_S_${name}_X`);
+		// A Logix step is a tag of its own (`Seq[1].X`), read in the chart's
+		// program.
+		const v = model.scope ? liveValue(`${name}.X`, model.scope) : liveValue(`_S_${name}_X`);
 		return typeof v === 'boolean' ? v : undefined;
 	}
 
