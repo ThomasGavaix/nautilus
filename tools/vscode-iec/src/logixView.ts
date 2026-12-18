@@ -44,6 +44,7 @@ import {
   groupUses,
   stepIndex,
   accessIcon,
+  writesTag,
   parseOpenLink,
   openLinkUse,
   refsArgs,
@@ -609,6 +610,22 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
   const sources = new Map<string, DocumentSource>();
   const refsTree = new RefsTree();
   const refsView = vscode.window.createTreeView("nautilusLogixRefs", { treeDataProvider: refsTree, showCollapseAll: true });
+  // The tag last searched, and whether the list keeps only the writes.
+  let searched: { s: LogixSource; tag: string; scope?: string; refs: TagRefs; routines: ReturnType<typeof routinePicks> } | undefined;
+  let writesOnly = false;
+  // Fill the Tag Uses view (and what F4 steps through) from the last search.
+  const showUses = (): boolean => {
+    if (!searched) return false;
+    const { s, tag, scope, refs, routines } = searched;
+    const uses = writesOnly ? refs.uses.filter(writesTag) : refs.uses;
+    found = uses.length ? { s, tag, uses, routines, at: 0 } : undefined;
+    refsTree.set(uses);
+    refsView.title = "Tag Uses";
+    refsView.description = `${tag}${scope ? " (" + scope.replace(/^Program:/, "") + ")" : ""}`;
+    refsView.message = writesOnly ? `${uses.length} of ${refs.uses.length} uses write it (or may)` : refsSummary(refs);
+    void vscode.commands.executeCommand("setContext", "nautilus.logixUses", uses.length > 1);
+    return uses.length > 0;
+  };
   // The uses of the tag last searched, to step through them (F4, Shift+F4).
   let found: { s: LogixSource; tag: string; uses: TagUse[]; routines: ReturnType<typeof routinePicks>; at: number } | undefined;
   const goToUse = async (i: number): Promise<void> => {
@@ -750,13 +767,11 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
       }
       const refs = res.value as TagRefs;
       const routines = routinePicks(outline);
-      found = refs.uses.length ? { s, tag, uses: refs.uses, routines, at: 0 } : undefined;
-      refsTree.set(refs.uses);
-      refsView.title = "Tag Uses";
-      refsView.description = `${tag}${scope ? " (" + scope.replace(/^Program:/, "") + ")" : ""}`;
-      refsView.message = refsSummary(refs);
-      void vscode.commands.executeCommand("setContext", "nautilus.logixUses", refs.uses.length > 1);
-      if (refs.uses.length) await goToUse(0);
+      searched = { s, tag, scope, refs, routines };
+      writesOnly = false;
+      void vscode.commands.executeCommand("setContext", "nautilus.logixWritesOnly", false);
+      const shown = showUses();
+      if (shown) await goToUse(0);
       else await vscode.commands.executeCommand("nautilusLogixRefs.focus");
       return refs;
     }),
@@ -802,6 +817,16 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
         const use = openLinkUse(link, routine.ref);
         if (!opened.error && use) await panels.reveal(s, routine, use, link.tag ?? "");
       },
+    }),
+    vscode.commands.registerCommand("nautilus.logix.writesOnly", () => {
+      writesOnly = true;
+      void vscode.commands.executeCommand("setContext", "nautilus.logixWritesOnly", true);
+      showUses();
+    }),
+    vscode.commands.registerCommand("nautilus.logix.allUses", () => {
+      writesOnly = false;
+      void vscode.commands.executeCommand("setContext", "nautilus.logixWritesOnly", false);
+      showUses();
     }),
     vscode.commands.registerCommand("nautilus.logix.goToUse", (i: number) => goToUse(i)),
     vscode.commands.registerCommand("nautilus.logix.nextUse", () => stepUse(1)),

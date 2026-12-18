@@ -479,6 +479,12 @@ export function groupUses(uses: TagUse[]): { routine: string; ref: string; uses:
   return out;
 }
 
+/** Does the use change the tag? A write, both, or an instruction whose
+ * direction is not known (it may). */
+export function writesTag(u: TagUse): boolean {
+  return u.access === "write" || u.access === "read/write" || u.access === "?";
+}
+
 /** How a list shows what a use does to the tag: a codicon and a word. */
 export function accessIcon(access: string | undefined): { icon: string; label: string } {
   switch (access) {

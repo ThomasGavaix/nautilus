@@ -221,6 +221,16 @@
         "title": "nautilus: Go to a Tag Use"
       },
       {
+        "command": "nautilus.logix.writesOnly",
+        "title": "nautilus: Tag Uses: Writes Only",
+        "icon": "$(edit)"
+      },
+      {
+        "command": "nautilus.logix.allUses",
+        "title": "nautilus: Tag Uses: All Uses",
+        "icon": "$(list-flat)"
+      },
+      {
         "command": "nautilus.logix.nextUse",
         "title": "nautilus: Next Use of the Found Tag",
         "icon": "$(arrow-down)"
@@ -474,6 +484,16 @@
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "nautilus.logix.writesOnly",
+          "when": "view == nautilusLogixRefs && !nautilus.logixWritesOnly",
+          "group": "navigation@0"
+        },
+        {
+          "command": "nautilus.logix.allUses",
+          "when": "view == nautilusLogixRefs && nautilus.logixWritesOnly",
+          "group": "navigation@0"
+        },
         {
           "command": "nautilus.logix.previousUse",
           "when": "view == nautilusLogixRefs && nautilus.logixUses",
@@ -765,6 +785,14 @@
         {
           "command": "nautilus.logix.goToUse",
           "when": "false"
+        },
+        {
+          "command": "nautilus.logix.writesOnly",
+          "when": "!isWeb && !nautilus.logixWritesOnly"
+        },
+        {
+          "command": "nautilus.logix.allUses",
+          "when": "!isWeb && nautilus.logixWritesOnly"
         },
         {
           "command": "nautilus.logix.nextUse",

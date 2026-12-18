@@ -12,6 +12,7 @@ import {
   groupUses,
   stepIndex,
   accessIcon,
+  writesTag,
   parseOpenLink,
   openLinkUse,
   refsArgs,
@@ -400,6 +401,11 @@ test("an open link names a routine and a place, and says what is wrong when it d
   assert.match((parseOpenLink("/elsewhere", "routine=R") as { error: string }).error, /unknown link/);
   assert.deepEqual(openLinkUse({ routine: "R", where: "step S[1]" }, "Program:P/R"), { ref: "Program:P/R", kind: "step", where: "step S[1]", text: "", line: 0, routine: "" });
   assert.equal(openLinkUse({ routine: "R" }, "Program:P/R"), undefined);
+});
+
+test("writesTag keeps the uses that may change the tag", () => {
+  const u = (access?: string) => ({ ref: "r", kind: "rung", where: "rung 1", text: "", line: 1, routine: "r", access });
+  assert.deepEqual(["write", "read/write", "?", "read", "", undefined].map((a) => writesTag(u(a))), [true, true, true, false, false, false]);
 });
 
 test("stepIndex goes round the uses in both directions", () => {
