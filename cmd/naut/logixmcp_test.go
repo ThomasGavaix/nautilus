@@ -286,3 +286,92 @@ func TestLogixMCPWritesOnly(t *testing.T) {
 		t.Errorf("writes only:\n%s", only)
 	}
 }
+
+const tinyL5X = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RSLogix5000Content SchemaRevision="1.0" TargetName="M" TargetType="Controller" ContainsContext="true">
+<Controller Use="Target" Name="M">
+<Tags><Tag Name="Level" TagType="Base" DataType="REAL" Radix="Float" Constant="false" ExternalAccess="Read/Write"/></Tags>
+<Programs><Program Name="P" MainRoutineName="Main"><Routines>
+<Routine Name="Main" Type="ST"><STContent><Line Number="0">Level := 1.0;</Line></STContent></Routine>
+</Routines></Program></Programs>
+</Controller>
+</RSLogix5000Content>
+`
+
+// Streamable HTTP without sessions: one message per POST, JSON back, 202 for a notification, and nothing else
+// allowed. Every tool says it only reads.
+func TestLogixMCPHTTP(t *testing.T) {
+	f, err := l5x.Parse([]byte(tinyL5X))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(mcpHTTPHandler(f, "nowhere.jsonl", newLiveSource("http://127.0.0.1:1")))
+	defer server.Close()
+	post := func(body string, headers map[string]string) (int, string) {
+		req, _ := http.NewRequest(http.MethodPost, server.URL, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(resp.Body)
+		return resp.StatusCode, b.String()
+	}
+
+	status, body := post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}`, nil)
+	if status != http.StatusOK || !strings.Contains(body, `"naut-logix"`) {
+		t.Fatalf("initialize = %d %s", status, body)
+	}
+	if status, body = post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`, nil); status != http.StatusAccepted || body != "" {
+		t.Fatalf("notification = %d %q; want 202 and no body", status, body)
+	}
+
+	status, body = post(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, nil)
+	var listed struct {
+		Result struct {
+			Tools []struct {
+				Name        string
+				Annotations map[string]any
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(body), &listed); err != nil || status != http.StatusOK || len(listed.Result.Tools) != len(mcpTools) {
+		t.Fatalf("tools/list = %d %s (%v)", status, body, err)
+	}
+	for _, tool := range listed.Result.Tools {
+		if tool.Annotations["readOnlyHint"] != true {
+			t.Errorf("tool %s does not announce readOnlyHint=true: %v", tool.Name, tool.Annotations)
+		}
+	}
+
+	status, body = post(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"project","arguments":{}}}`, nil)
+	if status != http.StatusOK || !strings.Contains(body, "Program:P") {
+		t.Fatalf("tools/call project = %d %s", status, body)
+	}
+	if status, body = post(`{not json`, nil); status != http.StatusOK || !strings.Contains(body, "-32700") {
+		t.Fatalf("a malformed message = %d %s; want a JSON-RPC parse error", status, body)
+	}
+
+	if status, _ = post(`{"jsonrpc":"2.0","id":4,"method":"ping"}`, map[string]string{"Origin": "https://evil.example"}); status != http.StatusForbidden {
+		t.Fatalf("a foreign origin = %d; want 403", status)
+	}
+	if status, _ = post(`{"jsonrpc":"2.0","id":5,"method":"ping"}`, map[string]string{"Origin": "http://localhost:3000"}); status != http.StatusOK {
+		t.Fatalf("a local origin = %d; want 200", status)
+	}
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		req, _ := http.NewRequest(method, server.URL, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Errorf("%s = %d; want 405", method, resp.StatusCode)
+		}
+	}
+}

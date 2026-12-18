@@ -6,17 +6,22 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joyautomation/nautilus/lang/l5x"
 )
 
 // `naut logix mcp <file.L5X>` serves an export to an agent over the Model
-// Context Protocol on stdio, so it can read a Logix project the way it
+// Context Protocol on stdio (or Streamable HTTP on the loopback with --http),
+// so it can read a Logix project the way it
 // reads a source tree. Read-only: it reads the file and never talks to a
 // controller.
 
@@ -382,75 +387,135 @@ func mcpCall(f *l5x.File, journal string, live *liveSource, name string, args ma
 	return "", fmt.Errorf("unknown tool %q", name)
 }
 
+// mcpListedTool is a tool as tools/list shows it. Every tool here only reads, and says so: a client that
+// separates reading from writing relies on it.
+type mcpListedTool struct {
+	mcpTool
+	Annotations map[string]any `json:"annotations"`
+}
+
+func listedMCPTools() []mcpListedTool {
+	listed := make([]mcpListedTool, len(mcpTools))
+	for i, tool := range mcpTools {
+		listed[i] = mcpListedTool{mcpTool: tool, Annotations: map[string]any{"readOnlyHint": true, "destructiveHint": false}}
+	}
+	return listed
+}
+
+// answerMCP answers one JSON-RPC message. It returns nil for a notification, which wants no answer.
+func answerMCP(raw []byte, f *l5x.File, journal string, live *liveSource) map[string]any {
+	var req struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params struct {
+			ProtocolVersion string         `json:"protocolVersion"`
+			Name            string         `json:"name"`
+			Arguments       map[string]any `json:"arguments"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": err.Error()}}
+	}
+	if len(req.ID) == 0 {
+		return nil
+	}
+	resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
+	switch req.Method {
+	case "initialize":
+		v := req.Params.ProtocolVersion
+		if v == "" {
+			v = "2025-06-18"
+		}
+		resp["result"] = map[string]any{
+			"protocolVersion": v,
+			"capabilities":    map[string]any{"tools": map[string]any{}},
+			"serverInfo":      map[string]any{"name": "naut-logix", "version": "1"},
+		}
+	case "ping":
+		resp["result"] = map[string]any{}
+	case "tools/list":
+		resp["result"] = map[string]any{"tools": listedMCPTools()}
+	case "tools/call":
+		// An agent may send a number where a string is declared.
+		args := map[string]string{}
+		for k, v := range req.Params.Arguments {
+			args[k] = fmt.Sprint(v)
+		}
+		text, err := mcpCall(f, journal, live, req.Params.Name, args)
+		if err != nil {
+			text = err.Error()
+		}
+		if len(text) > mcpMaxText {
+			text = strings.ToValidUTF8(text[:mcpMaxText], "") + "\n… cut short: ask for something narrower"
+		}
+		resp["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}, "isError": err != nil}
+	default:
+		resp["error"] = map[string]any{"code": -32601, "message": "method not found: " + req.Method}
+	}
+	return resp
+}
+
 // serveMCP answers newline-delimited JSON-RPC messages until in ends.
 func serveMCP(in io.Reader, out io.Writer, f *l5x.File, journal string, live *liveSource) error {
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(out)
 	for sc.Scan() {
-		var req struct {
-			ID     json.RawMessage `json:"id"`
-			Method string          `json:"method"`
-			Params struct {
-				ProtocolVersion string         `json:"protocolVersion"`
-				Name            string         `json:"name"`
-				Arguments       map[string]any `json:"arguments"`
-			} `json:"params"`
-		}
-		if err := json.Unmarshal(sc.Bytes(), &req); err != nil {
-			if err := enc.Encode(map[string]any{"jsonrpc": "2.0", "id": nil, "error": map[string]any{"code": -32700, "message": err.Error()}}); err != nil {
+		if resp := answerMCP(sc.Bytes(), f, journal, live); resp != nil {
+			if err := enc.Encode(resp); err != nil {
 				return err
 			}
-			continue
-		}
-		if len(req.ID) == 0 {
-			continue // a notification wants no answer
-		}
-		resp := map[string]any{"jsonrpc": "2.0", "id": req.ID}
-		switch req.Method {
-		case "initialize":
-			v := req.Params.ProtocolVersion
-			if v == "" {
-				v = "2025-06-18"
-			}
-			resp["result"] = map[string]any{
-				"protocolVersion": v,
-				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "naut-logix", "version": "1"},
-			}
-		case "ping":
-			resp["result"] = map[string]any{}
-		case "tools/list":
-			resp["result"] = map[string]any{"tools": mcpTools}
-		case "tools/call":
-			// An agent may send a number where a string is declared.
-			args := map[string]string{}
-			for k, v := range req.Params.Arguments {
-				args[k] = fmt.Sprint(v)
-			}
-			text, err := mcpCall(f, journal, live, req.Params.Name, args)
-			if err != nil {
-				text = err.Error()
-			}
-			if len(text) > mcpMaxText {
-				text = strings.ToValidUTF8(text[:mcpMaxText], "") + "\n… cut short: ask for something narrower"
-			}
-			resp["result"] = map[string]any{"content": []any{map[string]any{"type": "text", "text": text}}, "isError": err != nil}
-		default:
-			resp["error"] = map[string]any{"code": -32601, "message": "method not found: " + req.Method}
-		}
-		if err := enc.Encode(resp); err != nil {
-			return err
 		}
 	}
 	return sc.Err()
 }
 
+// mcpHTTPHandler serves MCP as Streamable HTTP without sessions: one JSON-RPC message per POST, answered as JSON,
+// and 202 for a notification. There is no stream from the server, so GET and DELETE are refused. A request that
+// names an origin other than the machine itself is refused, so that a web page cannot drive the server.
+func mcpHTTPHandler(f *l5x.File, journal string, live *liveSource) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			http.Error(w, "POST only", http.StatusMethodNotAllowed)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || (u.Hostname() != "localhost" && u.Hostname() != "127.0.0.1" && u.Hostname() != "::1") {
+				http.Error(w, "origin not allowed", http.StatusForbidden)
+				return
+			}
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4*1024*1024))
+		if err != nil {
+			http.Error(w, "message too large or unreadable", http.StatusRequestEntityTooLarge)
+			return
+		}
+		resp := answerMCP(raw, f, journal, live)
+		if resp == nil {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+}
+
+// serveMCPHTTP serves the MCP on 127.0.0.1:port at /mcp until it fails.
+func serveMCPHTTP(port int, f *l5x.File, journal string, live *liveSource) error {
+	mux := http.NewServeMux()
+	mux.Handle("/mcp", mcpHTTPHandler(f, journal, live))
+	srv := &http.Server{Addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	return srv.ListenAndServe()
+}
+
 func runLogixMCP(args []string) int {
 	fs := flag.NewFlagSet("logix mcp", flag.ContinueOnError)
 	source := fs.String("source", "http://localhost:8080", "controller base URL for the values and sfc tools (`naut logix serve`)")
+	httpPort := fs.Int("http", 0, "serve Streamable HTTP on 127.0.0.1:`port` (path /mcp, no sessions) instead of stdio")
 	fs.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: naut logix mcp [--source URL] <file.L5X> [changes.jsonl]")
+		fmt.Fprintln(os.Stderr, "usage: naut logix mcp [--source URL] [--http PORT] <file.L5X> [changes.jsonl]")
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -470,8 +535,15 @@ func runLogixMCP(args []string) int {
 	if len(rest) == 2 {
 		journal = rest[1]
 	}
-	if err := serveMCP(os.Stdin, os.Stdout, f, journal, newLiveSource(*source)); err != nil {
-		fmt.Fprintln(os.Stderr, "naut logix mcp:", err)
+	live := newLiveSource(*source)
+	var serveErr error
+	if *httpPort > 0 {
+		serveErr = serveMCPHTTP(*httpPort, f, journal, live)
+	} else {
+		serveErr = serveMCP(os.Stdin, os.Stdout, f, journal, live)
+	}
+	if serveErr != nil {
+		fmt.Fprintln(os.Stderr, "naut logix mcp:", serveErr)
 		return 1
 	}
 	return 0
