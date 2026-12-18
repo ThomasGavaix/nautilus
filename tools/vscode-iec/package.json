@@ -1039,7 +1039,7 @@
             "filenamePattern": "*.l5x"
           }
         ],
-        "priority": "option"
+        "priority": "default"
       },
       {
         "viewType": "nautilus.sfcDiagram",
