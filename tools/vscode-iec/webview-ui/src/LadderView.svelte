@@ -1696,9 +1696,10 @@
 		align-self: flex-start;
 		margin: calc(4px * var(--z)) 0 calc(6px * var(--z)) calc(20px * var(--z));
 		padding: calc(3px * var(--z)) calc(8px * var(--z));
-		border: 1px dashed color-mix(in srgb, var(--nx-comment) 55%, transparent);
+		border: 1px dashed color-mix(in srgb, var(--nx-note-fg) 55%, transparent);
 		border-radius: calc(4px * var(--z));
-		color: var(--nx-comment);
+		color: var(--nx-note-fg);
+		background: var(--nx-note-bg);
 		font-style: italic;
 		font-size: calc(11px * var(--z));
 		line-height: calc(15px * var(--z));

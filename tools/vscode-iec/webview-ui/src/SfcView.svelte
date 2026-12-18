@@ -1733,8 +1733,8 @@ if ((ev.key === 'Enter' || ev.key === 'F2') && !ev.ctrlKey && !ev.metaKey && !ev
 
 	/* ── comments (diagram notes) ─────────────────────────────────────── */
 	.notebox {
-		fill: var(--nx-panel-bg);
-		stroke: var(--nx-comment);
+		fill: var(--nx-note-bg);
+		stroke: var(--nx-note-fg);
 		stroke-width: 1.2;
 		stroke-dasharray: 3 2;
 		cursor: pointer;
@@ -1760,7 +1760,7 @@ if ((ev.key === 'Enter' || ev.key === 'F2') && !ev.ctrlKey && !ev.metaKey && !ev
 	.notetext {
 		font-family: var(--nx-mono);
 		font-size: 10px;
-		fill: var(--nx-comment);
+		fill: var(--nx-note-fg);
 		pointer-events: none;
 	}
 

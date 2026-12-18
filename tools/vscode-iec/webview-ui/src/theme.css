@@ -22,6 +22,9 @@
 	--nx-ui-ink: var(--vscode-foreground, #ccc); /* chrome/UI ink */
 	--nx-input-ink: var(--vscode-input-foreground, #ccc);
 	--nx-muted: var(--vscode-descriptionForeground, #888);
+	/* Comment boxes: yellow on black in every theme. */
+	--nx-note-fg: #ffd700;
+	--nx-note-bg: #000000;
 	--nx-comment: var(--vscode-terminal-ansiGreen, #6a9955);
 
 	/* lines & emphasis */
