@@ -46,7 +46,7 @@ var mcpTools = []mcpTool{
 	{"summary", "What one routine does without reading it: what calls it and what it calls, the tags it writes (and who else reads them), reads (and who writes them), and both. Use it to choose what to read next.", mcpSchema([]string{"ref"}, "ref", "the routine, e.g. \"Program:Main/MainRoutine\" as listed by project")},
 	{"routine", "Routines as text: ladder rungs (with comments), structured text, or an SFC's steps, transitions and actions.", mcpSchema([]string{"ref"}, "ref", "the routine, e.g. \"Program:Main/MainRoutine\" as listed by project; several separated by commas")},
 	{"search_tags", "Find tags by part of their name or description.", mcpSchema([]string{"query"}, "query", "text to look for, case ignored")},
-	{"tag_uses", "Where a tag is used, each use marked read or write: ladder rungs, ST lines, SFC steps, transitions and actions, FBD elements. With member, only that member (uses of the whole tag, which reach it, are listed too). With scope \"AOI:<name>\", a parameter or local tag inside that Add-On Instruction.", mcpSchema([]string{"tag"}, "tag", "the tag's name", "scope", "\"Program:<name>\" for a program's own tag; \"AOI:<name>\" for a parameter or local tag of an Add-On Instruction; omit for a controller tag (or a program tag whose name is unique)", "member", "one member of the tag, e.g. \"really_done\", \"Result.fit_ok\" or \"[6].PRE\"")},
+	{"tag_uses", "Where a tag is used, each use marked read or write: ladder rungs, ST lines, SFC steps, transitions and actions, FBD elements. With member, only that member (uses of the whole tag, which reach it, are listed too). With scope \"AOI:<name>\", a parameter or local tag inside that Add-On Instruction.", mcpSchema([]string{"tag"}, "tag", "the tag's name", "scope", "\"Program:<name>\" for a program's own tag; \"AOI:<name>\" for a parameter or local tag of an Add-On Instruction; omit for a controller tag (or a program tag whose name is unique)", "member", "one member of the tag, e.g. \"really_done\", \"Result.fit_ok\" or \"[6].PRE\"", "writes_only", "\"true\" for the uses that write the tag, or may (an instruction whose direction is not known), leaving the reads out")},
 	{"aoi", "An Add-On Instruction: its parameters (those listed in each call are starred), local tags, routines and instances, and every call with the tag bound to each parameter. Use it to link a parameter seen inside the logic to the controller tag behind it.", mcpSchema([]string{"name"}, "name", "the Add-On Instruction's name, as listed by project")},
 	{"tag", "One tag: type, description, member comments, data type members and the value saved in the export (timer and step presets included; not live).", mcpSchema([]string{"tag"}, "tag", "the tag's name", "scope", "\"Program:<name>\" for a program's own tag", "member", "part of the value, e.g. \"[6].PRE\"")},
 	{"search_code", "Find text in the code and rung comments, e.g. \"service_request := 9\" or \"MOV(35\".", mcpSchema([]string{"query"}, "query", "text to look for, case ignored")},
@@ -60,7 +60,7 @@ var mcpTools = []mcpTool{
 // tagUsesText answers tag_uses. Without a scope a name that is only a
 // program's own tag is searched in each program that has it, and a name that
 // is no tag at all says what it is.
-func tagUsesText(f *l5x.File, journal, tag, scope, member string) string {
+func tagUsesText(f *l5x.File, journal, tag, scope, member string, writesOnly bool) string {
 	scopes := []string{scope}
 	if scope == "" {
 		if ps := programsWithTag(f, tag); len(ps) > 0 && !hasControllerTag(f, tag) {
@@ -90,6 +90,9 @@ func tagUsesText(f *l5x.File, journal, tag, scope, member string) string {
 		}
 		b.WriteString("\n")
 		for _, u := range r.Uses {
+			if writesOnly && !u.ChangesTag() {
+				continue
+			}
 			via := ""
 			if u.Via != "" {
 				via = " (" + u.Via + ")"
@@ -108,6 +111,9 @@ func tagUsesText(f *l5x.File, journal, tag, scope, member string) string {
 			fmt.Fprintf(&b, "via alias %s (-> %s): %d uses\n", h.Alias, h.Target, len(h.Refs.Uses))
 			for _, u := range h.Refs.Uses {
 				writes = writes || strings.Contains(u.Access, "write") || u.Access == "?"
+				if writesOnly && !u.ChangesTag() {
+					continue
+				}
 				fmt.Fprintf(&b, "%s %s [%s] (alias %s): %s\n", u.Ref, u.Where, u.Access, h.Alias, u.Full)
 			}
 		}
@@ -120,6 +126,9 @@ func tagUsesText(f *l5x.File, journal, tag, scope, member string) string {
 			fmt.Fprintf(&b, "%s is an alias of %s%s: %d uses of the target\n", tag, base, path, len(t.Uses))
 			for _, u := range t.Uses {
 				writes = writes || u.Via == "" && (strings.Contains(u.Access, "write") || u.Access == "?")
+				if writesOnly && !u.ChangesTag() {
+					continue
+				}
 				fmt.Fprintf(&b, "%s %s [%s] (target %s): %s\n", u.Ref, u.Where, u.Access, base, u.Full)
 			}
 		}
@@ -366,7 +375,7 @@ func mcpCall(f *l5x.File, journal string, live *liveSource, name string, args ma
 		if args["tag"] == "" {
 			return "", fmt.Errorf("tag is required")
 		}
-		return tagUsesText(f, journal, args["tag"], args["scope"], args["member"]), nil
+		return tagUsesText(f, journal, args["tag"], args["scope"], args["member"], strings.EqualFold(args["writes_only"], "true")), nil
 	case "calls":
 		return callsText(l5x.Calls(f), args["ref"]), nil
 	}

@@ -1,6 +1,7 @@
 package l5x
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -165,4 +166,71 @@ func TagReferencesAll(f *File, name, scope string) TagRefs {
 	}
 	sort.SliceStable(out.Uses, func(i, j int) bool { return first[out.Uses[i].Ref] < first[out.Uses[j].Ref] })
 	return out
+}
+
+// accessWords says in words what an access does to a tag.
+func accessWords(access string) string {
+	switch access {
+	case "read":
+		return "reads"
+	case "write":
+		return "writes"
+	case "read/write":
+		return "reads and writes"
+	case "?":
+		return "direction not known"
+	case "":
+		return "named in a comment"
+	}
+	return ""
+}
+
+// Present makes the uses ready to list: each says whether it writes, what
+// to mark in the code, and its label; the uses are grouped by routine and
+// summed up. With writesOnly the list keeps the uses that change the tag.
+func (r TagRefs) Present(writesOnly bool) TagRefs {
+	total := len(r.Uses)
+	uses := make([]TagUse, 0, len(r.Uses))
+	for _, u := range r.Uses {
+		u.Writes = u.ChangesTag()
+		u.Mark = u.Name
+		if u.Mark == "" {
+			u.Mark = r.Tag
+		}
+		u.Label = u.Text
+		if u.Via != "" {
+			u.Label = "(" + u.Via + ") " + u.Text
+		}
+		u.Does = accessWords(u.Access)
+		if !writesOnly || u.Writes {
+			uses = append(uses, u)
+		}
+	}
+	r.Uses = uses
+	r.Groups = nil
+	for _, u := range uses {
+		if n := len(r.Groups); n > 0 && r.Groups[n-1].Ref == u.Ref {
+			r.Groups[n-1].Uses = append(r.Groups[n-1].Uses, u)
+		} else {
+			r.Groups = append(r.Groups, UseGroup{Routine: u.Routine, Ref: u.Ref, Uses: []TagUse{u}})
+		}
+	}
+	plural := func(n int, word string) string {
+		if n == 1 {
+			return fmt.Sprintf("1 %s", word)
+		}
+		return fmt.Sprintf("%d %ss", n, word)
+	}
+	switch {
+	case total == 0:
+		r.Summary = "no use found in the programs (an Add-On Instruction's own names are searched with scope AOI:<name>)"
+	case writesOnly:
+		r.Summary = fmt.Sprintf("%d of %s write it (or may)", len(uses), plural(total, "use"))
+	default:
+		r.Summary = fmt.Sprintf("%s in %s", plural(len(uses), "use"), plural(len(r.Groups), "routine"))
+		if r.Truncated {
+			r.Summary += " — list cut short"
+		}
+	}
+	return r
 }

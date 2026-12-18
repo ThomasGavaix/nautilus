@@ -31,7 +31,18 @@ type TagUse struct {
 	// Name is the name the code uses here when it is not the one searched:
 	// an alias of the tag, or the target of an alias.
 	Name string `json:"name,omitempty"`
-	Full string `json:"-"` // Text without the clip
+	// What Present adds, so that a list shows a use without deciding anything:
+	Writes bool   `json:"writes,omitempty"` // it changes the tag, or may (direction not known)
+	Mark   string `json:"mark,omitempty"`   // the name to mark in the code here
+	Label  string `json:"label,omitempty"`  // Text, led by the way the tag is reached when not by its own name
+	Does   string `json:"does,omitempty"`   // what the use does to the tag, in words
+	Full   string `json:"-"`                // Text without the clip
+}
+
+// ChangesTag says the use writes the tag, or may: an instruction whose
+// direction is not known is not ruled out.
+func (u TagUse) ChangesTag() bool {
+	return u.Access == "write" || u.Access == "read/write" || u.Access == "?"
 }
 
 // TagRefs are the uses of one tag.
@@ -40,6 +51,17 @@ type TagRefs struct {
 	Scope     string   `json:"scope,omitempty"` // "" controller, else "Program:<name>"
 	Uses      []TagUse `json:"uses"`
 	Truncated bool     `json:"truncated,omitempty"`
+	// Groups are Uses by routine, in the order the routines were first met;
+	// Summary says what the list holds. Both are set by Present.
+	Groups  []UseGroup `json:"groups,omitempty"`
+	Summary string     `json:"summary,omitempty"`
+}
+
+// UseGroup is the uses of one routine.
+type UseGroup struct {
+	Routine string   `json:"routine"` // Program/Routine, for display
+	Ref     string   `json:"ref"`     // as OutlineRoutine.Ref
+	Uses    []TagUse `json:"uses"`
 }
 
 const maxTagUses = 1000

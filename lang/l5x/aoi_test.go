@@ -1,6 +1,7 @@
 package l5x
 
 import (
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -266,5 +267,59 @@ func TestAOICallFromFBD(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q in\n%s", want, text)
 		}
+	}
+}
+
+// A list is made ready by Present: what writes, the name to mark, the label,
+// the groups and the summary, the same for every interface that shows it.
+func TestTagRefsPresent(t *testing.T) {
+	const src = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RSLogix5000Content SchemaRevision="1.0" TargetName="Pr" TargetType="Controller" ContainsContext="true">
+<Controller Use="Target" Name="Pr">
+<Tags>
+<Tag Name="Panel" TagType="Base" DataType="DINT"/>
+<Tag Name="Start" TagType="Alias" AliasFor="Panel.0"/>
+</Tags>
+<Programs><Program Name="P" MainRoutineName="A"><Routines>
+<Routine Name="A" Type="RLL"><RLLContent>
+<Rung Number="0" Type="N"><Text><![CDATA[XIC(Panel.1)OTE(O1);]]></Text></Rung>
+<Rung Number="1" Type="N"><Text><![CDATA[XIC(Start)OTE(O2);]]></Text></Rung>
+</RLLContent></Routine>
+<Routine Name="B" Type="RLL"><RLLContent>
+<Rung Number="0" Type="N"><Text><![CDATA[OTL(Panel);]]></Text></Rung>
+<Rung Number="1" Type="N"><Text><![CDATA[ZZZ(Panel);]]></Text></Rung>
+</RLLContent></Routine>
+</Routines></Program></Programs>
+</Controller>
+</RSLogix5000Content>
+`
+	f, err := Parse([]byte(src))
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := TagReferencesAll(f, "Panel", "").Present(false)
+	if all.Summary != "4 uses in 2 routines" || len(all.Groups) != 2 || all.Groups[0].Routine != "P/A" || len(all.Groups[0].Uses) != 2 {
+		t.Errorf("summary %q, groups %+v", all.Summary, all.Groups)
+	}
+	var marks []string
+	for _, u := range all.Uses {
+		// an alias use is led by its route in the label
+		marks = append(marks, fmt.Sprintf("%s:%s:%s:%v", u.Where, u.Mark, u.Does, strings.HasPrefix(u.Label, "(alias")))
+	}
+	want := []string{"rung 0:Panel:reads:false", "rung 1:Start:reads:true", "rung 0:Panel:writes:false", "rung 1:Panel:direction not known:false"}
+	if strings.Join(marks, "|") != strings.Join(want, "|") {
+		t.Errorf("uses\n got %q\nwant %q", marks, want)
+	}
+	only := TagReferencesAll(f, "Panel", "").Present(true)
+	if only.Summary != "2 of 4 uses write it (or may)" || len(only.Groups) != 1 || only.Groups[0].Routine != "P/B" {
+		t.Errorf("writes only: %q %+v", only.Summary, only.Groups)
+	}
+	for _, u := range only.Uses {
+		if !u.Writes {
+			t.Errorf("a read in the writes-only list: %+v", u)
+		}
+	}
+	if none := TagReferencesAll(f, "Nope", "").Present(false); !strings.Contains(none.Summary, "no use found") {
+		t.Errorf("no use: %q", none.Summary)
 	}
 }

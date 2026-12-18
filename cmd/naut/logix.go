@@ -65,7 +65,7 @@ Usage:
                                        the tags that are instances of it.
                                        What the extension's Logix tree
                                        and routine picker are built from.
-  naut logix graph --refs <tag> [--scope Program:<name>] <file.L5X|->
+  naut logix graph --refs <tag> [--scope Program:<name>] [--writes] <file.L5X|->
                                        Emit where a tag is used, as JSON:
                                        every ladder rung, structured text
                                        line and SFC step, transition or
@@ -565,6 +565,7 @@ func runLogixGraph(args []string) int {
 	list := fs.Bool("list", false, "emit the project outline instead of a routine")
 	refs := fs.String("refs", "", "emit where this tag is used instead of a routine")
 	scope := fs.String("scope", "", "with --refs: \"Program:<name>\" for that program's own tag (default: a controller tag)")
+	writes := fs.Bool("writes", false, "with --refs: only the uses that write the tag, or may")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -586,6 +587,10 @@ func runLogixGraph(args []string) int {
 	}
 	if *scope != "" && *refs == "" {
 		fmt.Fprintln(os.Stderr, "naut logix graph: --scope goes with --refs")
+		return 2
+	}
+	if *writes && *refs == "" {
+		fmt.Fprintln(os.Stderr, "naut logix graph: --writes goes with --refs")
 		return 2
 	}
 	if *list && *aois {
@@ -615,7 +620,7 @@ func runLogixGraph(args []string) int {
 		return 0
 	}
 	if *refs != "" {
-		_ = enc.Encode(l5x.TagReferencesAll(f, *refs, *scope))
+		_ = enc.Encode(l5x.TagReferencesAll(f, *refs, *scope).Present(*writes))
 		return 0
 	}
 	routine := ""

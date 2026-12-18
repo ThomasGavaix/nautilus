@@ -177,17 +177,17 @@ func TestLogixMCPExternalWriter(t *testing.T) {
 	if err := os.WriteFile(journal, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got := tagUsesText(f, journal, "Exch", "", "done")
+	got := tagUsesText(f, journal, "Exch", "", "done", false)
 	if !strings.Contains(got, "no direct write in the code, yet the journal saw it change 2 times (10:00:02 to 10:00:05): Pgm_Exch.done (2)") {
 		t.Errorf("member note:\n%s", got)
 	}
-	if got := tagUsesText(f, journal, "Exch", "", ""); !strings.Contains(got, "change 3 times") {
+	if got := tagUsesText(f, journal, "Exch", "", "", false); !strings.Contains(got, "change 3 times") {
 		t.Errorf("whole tag note:\n%s", got)
 	}
-	if got := tagUsesText(f, journal, "Local", "", ""); strings.Contains(got, "no direct write in the code") {
+	if got := tagUsesText(f, journal, "Local", "", "", false); strings.Contains(got, "no direct write in the code") {
 		t.Errorf("a tag the code writes needs no note:\n%s", got)
 	}
-	if got := tagUsesText(f, "nowhere.jsonl", "Exch", "", "done"); strings.Contains(got, "journal") {
+	if got := tagUsesText(f, "nowhere.jsonl", "Exch", "", "done", false); strings.Contains(got, "journal") {
 		t.Errorf("no journal, no note:\n%s", got)
 	}
 }
@@ -237,7 +237,7 @@ func TestLogixMCPAliases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := tagUsesText(f, "nowhere.jsonl", "Panel", "", "")
+	got := tagUsesText(f, "nowhere.jsonl", "Panel", "", "", false)
 	for _, want := range []string{
 		"via alias PanelStart (-> Panel.0): 1 uses", "Program:P/Main rung 0 [read] (alias PanelStart)",
 		"via alias PanelAlarm (-> Panel.Alarm.31): 1 uses", "(alias PanelAlarm)",
@@ -249,12 +249,40 @@ func TestLogixMCPAliases(t *testing.T) {
 		}
 	}
 	// A member asked for keeps the aliases of that member only.
-	got = tagUsesText(f, "nowhere.jsonl", "Panel", "", "Alarm")
+	got = tagUsesText(f, "nowhere.jsonl", "Panel", "", "Alarm", false)
 	if !strings.Contains(got, "via alias PanelAlarm") || strings.Contains(got, "PanelStart (") {
 		t.Errorf("member Alarm:\n%s", got)
 	}
-	got = tagUsesText(f, "nowhere.jsonl", "ShortStart", "", "")
+	got = tagUsesText(f, "nowhere.jsonl", "ShortStart", "", "", false)
 	if !strings.Contains(got, "ShortStart is an alias of PanelStart: 1 uses of the target") {
 		t.Errorf("an alias points to its target:\n%s", got)
+	}
+}
+
+// writes_only leaves the reads out of tag_uses.
+func TestLogixMCPWritesOnly(t *testing.T) {
+	f, err := l5x.Parse([]byte(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<RSLogix5000Content SchemaRevision="1.0" TargetName="M" TargetType="Controller" ContainsContext="true">
+<Controller Use="Target" Name="M">
+<Tags><Tag Name="Run" TagType="Base" DataType="BOOL"/></Tags>
+<Programs><Program Name="P" MainRoutineName="Main"><Routines>
+<Routine Name="Main" Type="RLL"><RLLContent>
+<Rung Number="0" Type="N"><Text><![CDATA[XIC(Run)OTE(Lamp);]]></Text></Rung>
+<Rung Number="1" Type="N"><Text><![CDATA[XIC(Go)OTL(Run);]]></Text></Rung>
+</RLLContent></Routine>
+</Routines></Program></Programs>
+</Controller>
+</RSLogix5000Content>
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := tagUsesText(f, "nowhere.jsonl", "Run", "", "", false)
+	only := tagUsesText(f, "nowhere.jsonl", "Run", "", "", true)
+	if !strings.Contains(all, "rung 0 [read]") || !strings.Contains(all, "rung 1 [write]") {
+		t.Errorf("all uses:\n%s", all)
+	}
+	if strings.Contains(only, "rung 0") || !strings.Contains(only, "rung 1 [write]") {
+		t.Errorf("writes only:\n%s", only)
 	}
 }
