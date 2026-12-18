@@ -25,7 +25,10 @@ type TagUse struct {
 	// Access is "read", "write", "read/write", "?" (an instruction whose
 	// direction is not tabled) or "" (named in a comment only).
 	Access string `json:"access,omitempty"`
-	Full   string `json:"-"` // Text without the clip
+	// Via is "whole tag" when a member was asked for and the use is of the
+	// whole tag, which reaches the member without naming it.
+	Via  string `json:"via,omitempty"`
+	Full string `json:"-"` // Text without the clip
 }
 
 // TagRefs are the uses of one tag.
@@ -42,44 +45,75 @@ const maxTagUses = 1000
 // controller tag, else "Program:<name>" for that program's own tag: a
 // program tag is visible in its program only, and a controller tag in every
 // program that has not declared a tag of the same name (which shadows it).
+// "AOI:<name>" searches a parameter or local tag of that Add-On Instruction
+// in the routines of its definition.
 func TagReferences(f *File, name, scope string) TagRefs {
+	return TagReferencesMember(f, name, scope, "")
+}
+
+// TagReferencesMember is TagReferences for one member of the tag: "Run",
+// "[6].PRE", "Result.fit_ok". The uses of the whole tag, which reach the
+// member without naming it, are listed with it and marked Via.
+func TagReferencesMember(f *File, name, scope, member string) TagRefs {
 	out := TagRefs{Tag: name, Scope: scope, Uses: []TagUse{}}
 	if f == nil || f.Controller == nil || name == "" {
 		return out
 	}
 	re := regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_.])` + regexp.QuoteMeta(name) + `(?:[^A-Za-z0-9_]|$)`)
+	aoi, inAOI := strings.CutPrefix(scope, "AOI:")
 	// A program's own tag is also reached from another program as
 	// \Program.Tag (a safety tag read from the standard task, say).
 	var remote *regexp.Regexp
 	if prog, ok := strings.CutPrefix(scope, "Program:"); ok {
 		remote = regexp.MustCompile(`(?i)\\` + regexp.QuoteMeta(prog) + `\.` + regexp.QuoteMeta(name) + `(?:[^A-Za-z0-9_]|$)`)
 	}
+	var patterns [3]*regexp.Regexp
+	if member != "" {
+		patterns[0], patterns[1], patterns[2] = memberPatterns(name, member)
+	}
 	own := map[string]*Program{}
 	for _, p := range f.Controller.Programs {
 		own[p.Name] = p
 	}
-	walkUnits(f, false, func(u codeUnit) bool {
+	walkUnits(f, inAOI, func(u codeUnit) bool {
 		match, asName := re, name
-		if scope != "" && !strings.EqualFold(scope, "Program:"+u.program) {
-			if remote == nil {
+		switch {
+		case inAOI:
+			if !strings.HasPrefix(strings.ToLower(u.ref), strings.ToLower("AOI:"+aoi+"/")) {
+				return true
+			}
+		case scope != "" && !strings.EqualFold(scope, "Program:"+u.program):
+			if remote == nil || member != "" {
 				return true
 			}
 			match = remote
 			asName = remoteMark + strings.TrimPrefix(scope, "Program:") + remoteSep + name
-		}
-		if scope == "" && declares(own[u.program], name) {
+		case scope == "" && declares(own[u.program], name):
 			return true
 		}
 		if !match.MatchString(u.text) && !(u.kind == "transition" && match.MatchString(u.comment)) &&
 			!(u.kind == "action" && match.MatchString(u.comment)) {
 			return true
 		}
+		access, via := "", ""
+		if member == "" {
+			access = accessOf(unitFlows(f, u), asName)
+		} else {
+			a, hit, whole := memberAccess(f, u, name, member, patterns)
+			if !hit && !whole {
+				return true
+			}
+			access = a
+			if !hit {
+				via = "whole tag"
+			}
+		}
 		if len(out.Uses) >= maxTagUses {
 			out.Truncated = true
 			return false
 		}
 		out.Uses = append(out.Uses, TagUse{Ref: u.ref, Kind: u.kind, Where: u.where, Text: clipUse(u.text), Full: strings.Join(strings.Fields(u.text), " "),
-			Access: accessOf(unitFlows(f, u), asName), Line: u.line, Routine: u.routine})
+			Access: access, Via: via, Line: u.line, Routine: u.routine})
 		return true
 	})
 	return out
