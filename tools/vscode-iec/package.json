@@ -216,12 +216,18 @@
         "icon": "$(search)"
       },
       {
+        "command": "nautilus.logix.goToUse",
+        "title": "nautilus: Go to a Tag Use"
+      },
+      {
         "command": "nautilus.logix.nextUse",
-        "title": "nautilus: Next Use of the Found Tag"
+        "title": "nautilus: Next Use of the Found Tag",
+        "icon": "$(arrow-down)"
       },
       {
         "command": "nautilus.logix.previousUse",
-        "title": "nautilus: Previous Use of the Found Tag"
+        "title": "nautilus: Previous Use of the Found Tag",
+        "icon": "$(arrow-up)"
       },
       {
         "command": "nautilus.logix.pickInstance",
@@ -446,10 +452,20 @@
           "name": "Logix",
           "contextualTitle": "nautilus",
           "when": "nautilus.logixOutline.active && !isWeb"
+        },
+        {
+          "id": "nautilusLogixRefs",
+          "name": "Tag Uses",
+          "contextualTitle": "nautilus",
+          "when": "nautilus.logixOutline.active && !isWeb"
         }
       ]
     },
     "viewsWelcome": [
+      {
+        "view": "nautilusLogixRefs",
+        "contents": "Where a tag is read or written appears here.\n[Find Logix Tag…](command:nautilus.logix.findTag)"
+      },
       {
         "view": "nautilusLiveValues",
         "contents": "No live values yet — start a controller with `naut run`, or point the editor at one.\n[Connect to Controller](command:nautilus.connect)\nValues stream over the same API the inline pills use."
@@ -457,6 +473,21 @@
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "nautilus.logix.previousUse",
+          "when": "view == nautilusLogixRefs && nautilus.logixUses",
+          "group": "navigation@1"
+        },
+        {
+          "command": "nautilus.logix.nextUse",
+          "when": "view == nautilusLogixRefs && nautilus.logixUses",
+          "group": "navigation@2"
+        },
+        {
+          "command": "nautilus.logix.findTag",
+          "when": "view == nautilusLogixRefs",
+          "group": "navigation@3"
+        },
         {
           "command": "nautilus.logix.openRoutine",
           "when": "view == nautilusLogix",
@@ -729,6 +760,10 @@
         {
           "command": "nautilus.logix.findTag",
           "when": "!isWeb"
+        },
+        {
+          "command": "nautilus.logix.goToUse",
+          "when": "false"
         },
         {
           "command": "nautilus.logix.nextUse",
@@ -1170,12 +1205,12 @@
       {
         "command": "nautilus.logix.nextUse",
         "key": "f4",
-        "when": "nautilus.logixUses && (activeWebviewPanelId == 'nautilus.logixRoutine' || resourceScheme == nautilus-logix)"
+        "when": "nautilus.logixUses && (activeWebviewPanelId == 'nautilus.logixRoutine' || resourceScheme == nautilus-logix || focusedView == nautilusLogixRefs)"
       },
       {
         "command": "nautilus.logix.previousUse",
         "key": "shift+f4",
-        "when": "nautilus.logixUses && (activeWebviewPanelId == 'nautilus.logixRoutine' || resourceScheme == nautilus-logix)"
+        "when": "nautilus.logixUses && (activeWebviewPanelId == 'nautilus.logixRoutine' || resourceScheme == nautilus-logix || focusedView == nautilusLogixRefs)"
       },
       {
         "command": "nautilus.playground.run",

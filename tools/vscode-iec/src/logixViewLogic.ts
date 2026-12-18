@@ -428,6 +428,7 @@ export interface TagUse {
   text: string;
   line: number;
   routine: string; // "Program/Routine", for display
+  access?: string; // read | write | read/write | ? | "" (a comment); absent from a naut that predates it
 }
 
 export interface TagRefs {
@@ -476,6 +477,23 @@ export function groupUses(uses: TagUse[]): { routine: string; ref: string; uses:
     else out.push({ routine: u.routine, ref: u.ref, uses: [u] });
   }
   return out;
+}
+
+/** How a list shows what a use does to the tag: a codicon and a word. */
+export function accessIcon(access: string | undefined): { icon: string; label: string } {
+  switch (access) {
+    case "read":
+      return { icon: "eye", label: "reads" };
+    case "write":
+      return { icon: "edit", label: "writes" };
+    case "read/write":
+      return { icon: "arrow-swap", label: "reads and writes" };
+    case "?":
+      return { icon: "question", label: "direction not known" };
+    case "":
+      return { icon: "comment", label: "named in a comment" };
+  }
+  return { icon: "circle-outline", label: "" };
 }
 
 /** The use after (1) or before (-1) the one shown, going round the list. */

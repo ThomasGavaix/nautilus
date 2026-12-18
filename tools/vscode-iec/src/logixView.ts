@@ -43,6 +43,7 @@ import {
   TagUse,
   groupUses,
   stepIndex,
+  accessIcon,
   refsArgs,
   refsSummary,
   tagPicks,
@@ -122,6 +123,59 @@ export type OpenResult = { rungs?: number; elements?: number; lines?: number; re
 const ST_SCHEME = LOGIX_SCHEME;
 
 /** The tree, for whichever L5X is in front of you. */
+/** The uses of the tag last searched, by routine: Studio 5000's cross
+ * reference window, in the side bar. A click goes to the use. */
+type RefGroup = { kind: "group"; routine: string; items: RefUse[] };
+type RefUse = { kind: "use"; use: TagUse; index: number; group: RefGroup };
+type RefNode = RefGroup | RefUse;
+
+class RefsTree implements vscode.TreeDataProvider<RefNode> {
+  private readonly changed = new vscode.EventEmitter<RefNode | undefined>();
+  readonly onDidChangeTreeData = this.changed.event;
+  groups: RefGroup[] = [];
+  uses: RefUse[] = [];
+
+  set(uses: TagUse[]): void {
+    this.groups = [];
+    this.uses = [];
+    for (const g of groupUses(uses)) {
+      const group: RefGroup = { kind: "group", routine: g.routine, items: [] };
+      for (const use of g.uses) {
+        const node: RefUse = { kind: "use", use, index: this.uses.length, group };
+        group.items.push(node);
+        this.uses.push(node);
+      }
+      this.groups.push(group);
+    }
+    this.changed.fire(undefined);
+  }
+
+  getTreeItem(n: RefNode): vscode.TreeItem {
+    if (n.kind === "group") {
+      const item = new vscode.TreeItem(n.routine, vscode.TreeItemCollapsibleState.Expanded);
+      item.description = `${n.items.length}`;
+      item.iconPath = new vscode.ThemeIcon("symbol-event");
+      return item;
+    }
+    const access = accessIcon(n.use.access);
+    const item = new vscode.TreeItem(n.use.where, vscode.TreeItemCollapsibleState.None);
+    item.description = n.use.text;
+    item.iconPath = new vscode.ThemeIcon(access.icon);
+    item.tooltip = new vscode.MarkdownString().appendText(`${access.label ? access.label + ": " : ""}${n.use.text}`);
+    item.command = { command: "nautilus.logix.goToUse", title: "Go to this use", arguments: [n.index] };
+    return item;
+  }
+
+  getChildren(n?: RefNode): RefNode[] {
+    if (!n) return this.groups;
+    return n.kind === "group" ? n.items : [];
+  }
+
+  getParent(n: RefNode): RefNode | undefined {
+    return n.kind === "use" ? n.group : undefined;
+  }
+}
+
 class OutlineTree implements vscode.TreeDataProvider<Item> {
   private readonly changed = new vscode.EventEmitter<Item | undefined>();
   readonly onDidChangeTreeData = this.changed.event;
@@ -538,6 +592,8 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
   const tree = new OutlineTree();
   const panels = new RoutinePanels(context, (s) => (tree.source === s ? tree.outline : undefined), live);
   const sources = new Map<string, DocumentSource>();
+  const refsTree = new RefsTree();
+  const refsView = vscode.window.createTreeView("nautilusLogixRefs", { treeDataProvider: refsTree, showCollapseAll: true });
   // The uses of the tag last searched, to step through them (F4, Shift+F4).
   let found: { s: LogixSource; tag: string; uses: TagUse[]; routines: ReturnType<typeof routinePicks>; at: number } | undefined;
   const goToUse = async (i: number): Promise<void> => {
@@ -548,6 +604,8 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
     if (!routine) return;
     const opened = await panels.open(found.s, routine);
     if (opened.error) return;
+    const node = refsTree.uses[i];
+    if (node) void Promise.resolve(refsView.reveal(node, { select: true, focus: false, expand: true })).catch(() => undefined);
     await panels.reveal(found.s, routine, use, found.tag);
     vscode.window.setStatusBarMessage(`${found.tag}: use ${i + 1} of ${found.uses.length}`, 3000);
   };
@@ -576,6 +634,7 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
   };
   context.subscriptions.push(
     vscode.window.registerTreeDataProvider("nautilusLogix", tree),
+    refsView,
     panels,
     vscode.window.onDidChangeActiveTextEditor(follow),
     vscode.window.tabGroups.onDidChangeTabs(follow),
@@ -663,23 +722,17 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
       }
       const refs = res.value as TagRefs;
       const routines = routinePicks(outline);
-      type UseItem = vscode.QuickPickItem & { ref?: string; use?: TagUse };
-      const items: UseItem[] = [];
-      for (const g of groupUses(refs.uses)) {
-        items.push({ label: g.routine, kind: vscode.QuickPickItemKind.Separator });
-        for (const u of g.uses) items.push({ label: u.where, description: u.text, ref: g.ref, use: u });
-      }
-      if (!items.length) items.push({ label: refsSummary(refs), description: "" });
-      const hit = await vscode.window.showQuickPick(items, {
-        title: `${tag}${scope ? " (" + scope.replace(/^Program:/, "") + ")" : ""} — ${refsSummary(refs)}`,
-        matchOnDescription: true,
-      });
-      const at = hit?.use ? refs.uses.indexOf(hit.use) : -1;
-      found = refs.uses.length ? { s, tag, uses: refs.uses, routines, at: Math.max(at, 0) } : undefined;
+      found = refs.uses.length ? { s, tag, uses: refs.uses, routines, at: 0 } : undefined;
+      refsTree.set(refs.uses);
+      refsView.title = "Tag Uses";
+      refsView.description = `${tag}${scope ? " (" + scope.replace(/^Program:/, "") + ")" : ""}`;
+      refsView.message = refsSummary(refs);
       void vscode.commands.executeCommand("setContext", "nautilus.logixUses", refs.uses.length > 1);
-      if (hit?.use && at >= 0) await goToUse(at);
+      if (refs.uses.length) await goToUse(0);
+      else await vscode.commands.executeCommand("nautilusLogixRefs.focus");
       return refs;
     }),
+    vscode.commands.registerCommand("nautilus.logix.goToUse", (i: number) => goToUse(i)),
     vscode.commands.registerCommand("nautilus.logix.nextUse", () => stepUse(1)),
     vscode.commands.registerCommand("nautilus.logix.previousUse", () => stepUse(-1)),
     // Read an AOI's routines in one instance's context: a picker, or (for

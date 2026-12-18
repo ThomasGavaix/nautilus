@@ -11,6 +11,7 @@ import {
   buildTree,
   groupUses,
   stepIndex,
+  accessIcon,
   refsArgs,
   refsSummary,
   tagPicks,
@@ -377,6 +378,13 @@ test("uses are grouped by routine and summarised, saying so when the list is cut
   assert.equal(refsSummary({ tag: "T", uses }), "3 uses in 2 routines");
   assert.equal(refsSummary({ tag: "T", uses: uses.slice(0, 1), truncated: true }), "1 use in 1 routine — list cut short");
   assert.match(refsSummary({ tag: "T", uses: [] }), /no use found/);
+});
+
+test("accessIcon says what a use does, and copes with a naut that gives no access", () => {
+  assert.deepEqual(accessIcon("write"), { icon: "edit", label: "writes" });
+  assert.equal(accessIcon("read/write").label, "reads and writes");
+  assert.equal(accessIcon("").icon, "comment");
+  assert.deepEqual(accessIcon(undefined), { icon: "circle-outline", label: "" });
 });
 
 test("stepIndex goes round the uses in both directions", () => {
