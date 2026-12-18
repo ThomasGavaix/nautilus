@@ -10,6 +10,7 @@ import {
   descriptionMap,
   buildTree,
   groupUses,
+  stepIndex,
   refsArgs,
   refsSummary,
   tagPicks,
@@ -376,6 +377,13 @@ test("uses are grouped by routine and summarised, saying so when the list is cut
   assert.equal(refsSummary({ tag: "T", uses }), "3 uses in 2 routines");
   assert.equal(refsSummary({ tag: "T", uses: uses.slice(0, 1), truncated: true }), "1 use in 1 routine — list cut short");
   assert.match(refsSummary({ tag: "T", uses: [] }), /no use found/);
+});
+
+test("stepIndex goes round the uses in both directions", () => {
+  assert.equal(stepIndex(0, 3, 1), 1);
+  assert.equal(stepIndex(2, 3, 1), 0);
+  assert.equal(stepIndex(0, 3, -1), 2);
+  assert.equal(stepIndex(0, 1, 1), 0);
 });
 
 test("descriptionMap: a program tag shadows a controller tag, member comments are keyed by operand", () => {

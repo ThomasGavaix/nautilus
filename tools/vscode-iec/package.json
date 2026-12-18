@@ -216,6 +216,14 @@
         "icon": "$(search)"
       },
       {
+        "command": "nautilus.logix.nextUse",
+        "title": "nautilus: Next Use of the Found Tag"
+      },
+      {
+        "command": "nautilus.logix.previousUse",
+        "title": "nautilus: Previous Use of the Found Tag"
+      },
+      {
         "command": "nautilus.logix.pickInstance",
         "title": "nautilus: Pick AOI Instance…",
         "icon": "$(symbol-class)"
@@ -723,6 +731,14 @@
           "when": "!isWeb"
         },
         {
+          "command": "nautilus.logix.nextUse",
+          "when": "!isWeb && nautilus.logixUses"
+        },
+        {
+          "command": "nautilus.logix.previousUse",
+          "when": "!isWeb && nautilus.logixUses"
+        },
+        {
           "command": "nautilus.logix.pickInstance",
           "when": "!isWeb && nautilus.logixAoiPanel"
         },
@@ -1151,6 +1167,16 @@
       }
     ],
     "keybindings": [
+      {
+        "command": "nautilus.logix.nextUse",
+        "key": "f4",
+        "when": "nautilus.logixUses && (activeWebviewPanelId == 'nautilus.logixRoutine' || resourceScheme == nautilus-logix)"
+      },
+      {
+        "command": "nautilus.logix.previousUse",
+        "key": "shift+f4",
+        "when": "nautilus.logixUses && (activeWebviewPanelId == 'nautilus.logixRoutine' || resourceScheme == nautilus-logix)"
+      },
       {
         "command": "nautilus.playground.run",
         "key": "f5",

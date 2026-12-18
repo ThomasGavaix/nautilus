@@ -168,15 +168,39 @@ text.nx-forced {
 	font-weight: 800;
 }
 
-/* A search result jumped to (reveal.ts). */
+/* A search result jumped to (reveal.ts): blinks twice, then reveal.ts takes
+ * the class off. */
 svg.nx-found {
-	background: color-mix(in srgb, #ffb000 16%, transparent);
 	outline: 2px solid #ffb000;
 	outline-offset: -2px;
+	animation: nx-blink-box 1.8s ease-in-out 1 forwards;
 }
 g.nx-found {
-	filter: drop-shadow(0 0 3px #ffb000) drop-shadow(0 0 7px #ffb000);
+	animation: nx-blink-glow 1.8s ease-in-out 1 forwards;
 }
 .nx-found-tag {
-	filter: drop-shadow(0 0 2px #ffb000) drop-shadow(0 0 5px #ffb000);
+	animation: nx-blink-glow 1.8s ease-in-out 1 forwards;
+}
+@keyframes nx-blink-box {
+	0%, 50% {
+		outline-color: #ffb000;
+		background-color: color-mix(in srgb, #ffb000 16%, transparent);
+	}
+	25%, 100% {
+		outline-color: transparent;
+		background-color: transparent;
+	}
+}
+@keyframes nx-blink-glow {
+	0%, 50% {
+		filter: drop-shadow(0 0 3px #ffb000) drop-shadow(0 0 7px #ffb000);
+	}
+	25%, 100% {
+		filter: drop-shadow(0 0 0 transparent) drop-shadow(0 0 0 transparent);
+	}
+}
+@media (prefers-reduced-motion: reduce) {
+	svg.nx-found, g.nx-found, .nx-found-tag {
+		animation: none;
+	}
 }

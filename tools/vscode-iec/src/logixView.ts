@@ -42,6 +42,7 @@ import {
   TagRefs,
   TagUse,
   groupUses,
+  stepIndex,
   refsArgs,
   refsSummary,
   tagPicks,
@@ -537,6 +538,22 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
   const tree = new OutlineTree();
   const panels = new RoutinePanels(context, (s) => (tree.source === s ? tree.outline : undefined), live);
   const sources = new Map<string, DocumentSource>();
+  // The uses of the tag last searched, to step through them (F4, Shift+F4).
+  let found: { s: LogixSource; tag: string; uses: TagUse[]; routines: ReturnType<typeof routinePicks>; at: number } | undefined;
+  const goToUse = async (i: number): Promise<void> => {
+    if (!found) return;
+    found.at = i;
+    const use = found.uses[i];
+    const routine = found.routines.find((r) => r.routine.ref === use.ref)?.routine;
+    if (!routine) return;
+    const opened = await panels.open(found.s, routine);
+    if (opened.error) return;
+    await panels.reveal(found.s, routine, use, found.tag);
+    vscode.window.setStatusBarMessage(`${found.tag}: use ${i + 1} of ${found.uses.length}`, 3000);
+  };
+  const stepUse = async (delta: 1 | -1): Promise<void> => {
+    if (found) await goToUse(stepIndex(found.at, found.uses.length, delta));
+  };
   const sourceFor = (doc: vscode.TextDocument): DocumentSource => {
     let s = sources.get(doc.uri.toString());
     if (!s) {
@@ -657,13 +674,14 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
         title: `${tag}${scope ? " (" + scope.replace(/^Program:/, "") + ")" : ""} — ${refsSummary(refs)}`,
         matchOnDescription: true,
       });
-      const routine = hit?.ref ? routines.find((r) => r.routine.ref === hit.ref)?.routine : undefined;
-      if (routine) {
-        const opened = await panels.open(s, routine);
-        if (!opened.error && hit?.use) await panels.reveal(s, routine, hit.use, tag);
-      }
+      const at = hit?.use ? refs.uses.indexOf(hit.use) : -1;
+      found = refs.uses.length ? { s, tag, uses: refs.uses, routines, at: Math.max(at, 0) } : undefined;
+      void vscode.commands.executeCommand("setContext", "nautilus.logixUses", refs.uses.length > 1);
+      if (hit?.use && at >= 0) await goToUse(at);
       return refs;
     }),
+    vscode.commands.registerCommand("nautilus.logix.nextUse", () => stepUse(1)),
+    vscode.commands.registerCommand("nautilus.logix.previousUse", () => stepUse(-1)),
     // Read an AOI's routines in one instance's context: a picker, or (for
     // links and the end-to-end test) the instance's label.
     vscode.commands.registerCommand("nautilus.logix.pickInstance", (label?: string) => panels.pickInstance(label)),

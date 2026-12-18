@@ -478,6 +478,11 @@ export function groupUses(uses: TagUse[]): { routine: string; ref: string; uses:
   return out;
 }
 
+/** The use after (1) or before (-1) the one shown, going round the list. */
+export function stepIndex(at: number, count: number, delta: 1 | -1): number {
+  return (at + delta + count) % count;
+}
+
 /** "3 uses in 2 routines", or what was asked for when nothing is found. */
 export function refsSummary(r: TagRefs): string {
   if (!r.uses.length) return "no use found in the programs (Add-On Instruction bodies are not searched)";

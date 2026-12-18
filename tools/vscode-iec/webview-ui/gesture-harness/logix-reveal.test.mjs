@@ -37,6 +37,17 @@ test('reveal scrolls a ladder to the rung and marks the tag', async () => {
 	});
 });
 
+test('the highlight blinks and goes away by itself', async () => {
+	await withPage(async (b) => {
+		await deliver(b, { type: 'ldModel', model: { name: 'R', rungs }, title: 'R', readOnly: true });
+		await deliver(b, { type: 'reveal', kind: 'rung', where: 'rung 30', tag: 'wanted' });
+		await sleep(700);
+		assert.equal((await state(b, 'svg[data-kind="rung"][data-id="30"]'))?.all, 1);
+		await sleep(1900);
+		assert.equal((await state(b, 'svg[data-kind="rung"][data-id="30"]'))?.all, 0);
+	});
+});
+
 test('reveal scrolls a chart to the step of an action, then to a transition', async () => {
 	await withPage(async (b) => {
 		await deliver(b, { type: 'sfcModel', model: { name: 'C', steps, trans, actions: [] }, title: 'C', readOnly: true });

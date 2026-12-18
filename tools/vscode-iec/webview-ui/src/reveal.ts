@@ -28,6 +28,8 @@ export function revealSelector(msg: RevealMsg, sfc: SfcModel | null): string | n
 
 const FOUND = 'nx-found';
 const FOUND_TAG = 'nx-found-tag';
+/** How long the highlight stays: the blink of theme.css, then it is gone. */
+const FLASH_MS = 1800;
 let attempt = 0;
 
 /** Find, scroll to and highlight. The diagram may still be drawing (a panel
@@ -61,6 +63,9 @@ export function revealInDiagram(msg: RevealMsg, sfc: () => SfcModel | null): voi
 				}
 			}
 			el.scrollIntoView({ block: 'center', inline: 'nearest' });
+			setTimeout(() => {
+				if (mine === attempt) clear();
+			}, FLASH_MS);
 		}, 200);
 	};
 	look();
