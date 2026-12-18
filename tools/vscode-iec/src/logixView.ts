@@ -41,16 +41,11 @@ import {
   viewOf,
   TagRefs,
   TagUse,
-  groupUses,
   stepIndex,
   accessIcon,
-  writesTag,
-  markedName,
-  useText,
   parseOpenLink,
   openLinkUse,
   refsArgs,
-  refsSummary,
   tagPicks,
 } from "./logixViewLogic";
 
@@ -140,10 +135,10 @@ class RefsTree implements vscode.TreeDataProvider<RefNode> {
   groups: RefGroup[] = [];
   uses: RefUse[] = [];
 
-  set(uses: TagUse[]): void {
+  set(refs: TagRefs): void {
     this.groups = [];
     this.uses = [];
-    for (const g of groupUses(uses)) {
+    for (const g of refs.groups ?? []) {
       const group: RefGroup = { kind: "group", routine: g.routine, items: [] };
       for (const use of g.uses) {
         const node: RefUse = { kind: "use", use, index: this.uses.length, group };
@@ -162,11 +157,11 @@ class RefsTree implements vscode.TreeDataProvider<RefNode> {
       item.iconPath = new vscode.ThemeIcon("symbol-event");
       return item;
     }
-    const access = accessIcon(n.use.access);
+    const text = n.use.label ?? n.use.text;
     const item = new vscode.TreeItem(n.use.where, vscode.TreeItemCollapsibleState.None);
-    item.description = useText(n.use);
-    item.iconPath = new vscode.ThemeIcon(access.icon);
-    item.tooltip = new vscode.MarkdownString().appendText(`${access.label ? access.label + ": " : ""}${useText(n.use)}`);
+    item.description = text;
+    item.iconPath = new vscode.ThemeIcon(accessIcon(n.use.access));
+    item.tooltip = new vscode.MarkdownString().appendText(`${n.use.does ? n.use.does + ": " : ""}${text}`);
     item.command = { command: "nautilus.logix.goToUse", title: "Go to this use", arguments: [n.index] };
     return item;
   }
@@ -613,20 +608,27 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
   const refsTree = new RefsTree();
   const refsView = vscode.window.createTreeView("nautilusLogixRefs", { treeDataProvider: refsTree, showCollapseAll: true });
   // The tag last searched, and whether the list keeps only the writes.
-  let searched: { s: LogixSource; tag: string; scope?: string; refs: TagRefs; routines: ReturnType<typeof routinePicks> } | undefined;
+  let searched: { s: LogixSource; tag: string; scope?: string; routines: ReturnType<typeof routinePicks> } | undefined;
   let writesOnly = false;
-  // Fill the Tag Uses view (and what F4 steps through) from the last search.
-  const showUses = (): boolean => {
-    if (!searched) return false;
-    const { s, tag, scope, refs, routines } = searched;
-    const uses = writesOnly ? refs.uses.filter(writesTag) : refs.uses;
-    found = uses.length ? { s, tag, uses, routines, at: 0 } : undefined;
-    refsTree.set(uses);
+  // Ask naut for the uses of the last search (all, or those that write the
+  // tag: its own rule) and fill the Tag Uses view and what F4 steps through.
+  const showUses = async (): Promise<TagRefs | undefined> => {
+    if (!searched) return undefined;
+    const { s, tag, scope, routines } = searched;
+    const { l5x } = await s.read();
+    const res = await runGraph(refsArgs(tag, scope, writesOnly), l5x);
+    if (res.error) {
+      void showError(`nautilus: ${res.error}`);
+      return undefined;
+    }
+    const refs = res.value as TagRefs;
+    found = refs.uses.length ? { s, tag, uses: refs.uses, routines, at: 0 } : undefined;
+    refsTree.set(refs);
     refsView.title = "Tag Uses";
     refsView.description = `${tag}${scope ? " (" + scope.replace(/^Program:/, "") + ")" : ""}`;
-    refsView.message = writesOnly ? `${uses.length} of ${refs.uses.length} uses write it (or may)` : refsSummary(refs);
-    void vscode.commands.executeCommand("setContext", "nautilus.logixUses", uses.length > 1);
-    return uses.length > 0;
+    refsView.message = refs.summary;
+    void vscode.commands.executeCommand("setContext", "nautilus.logixUses", refs.uses.length > 1);
+    return refs;
   };
   // The uses of the tag last searched, to step through them (F4, Shift+F4).
   let found: { s: LogixSource; tag: string; uses: TagUse[]; routines: ReturnType<typeof routinePicks>; at: number } | undefined;
@@ -640,7 +642,7 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
     if (opened.error) return;
     const node = refsTree.uses[i];
     if (node) void Promise.resolve(refsView.reveal(node, { select: true, focus: false, expand: true })).catch(() => undefined);
-    await panels.reveal(found.s, routine, use, markedName(use, found.tag));
+    await panels.reveal(found.s, routine, use, use.mark ?? found.tag);
     vscode.window.setStatusBarMessage(`${found.tag}: use ${i + 1} of ${found.uses.length}`, 3000);
   };
   const stepUse = async (delta: 1 | -1): Promise<void> => {
@@ -761,19 +763,11 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
         tag = chosen.tag;
         scope = chosen.scope;
       }
-      const { l5x } = await s.read();
-      const res = await runGraph(refsArgs(tag, scope), l5x);
-      if (res.error) {
-        void showError(`nautilus: ${res.error}`);
-        return undefined;
-      }
-      const refs = res.value as TagRefs;
-      const routines = routinePicks(outline);
-      searched = { s, tag, scope, refs, routines };
+      searched = { s, tag, scope, routines: routinePicks(outline) };
       writesOnly = false;
       void vscode.commands.executeCommand("setContext", "nautilus.logixWritesOnly", false);
-      const shown = showUses();
-      if (shown) await goToUse(0);
+      const refs = await showUses();
+      if (refs?.uses.length) await goToUse(0);
       else await vscode.commands.executeCommand("nautilusLogixRefs.focus");
       return refs;
     }),
@@ -823,12 +817,12 @@ export function registerLogixView(context: vscode.ExtensionContext, live?: LiveV
     vscode.commands.registerCommand("nautilus.logix.writesOnly", () => {
       writesOnly = true;
       void vscode.commands.executeCommand("setContext", "nautilus.logixWritesOnly", true);
-      showUses();
+      void showUses();
     }),
     vscode.commands.registerCommand("nautilus.logix.allUses", () => {
       writesOnly = false;
       void vscode.commands.executeCommand("setContext", "nautilus.logixWritesOnly", false);
-      showUses();
+      void showUses();
     }),
     vscode.commands.registerCommand("nautilus.logix.goToUse", (i: number) => goToUse(i)),
     vscode.commands.registerCommand("nautilus.logix.nextUse", () => stepUse(1)),

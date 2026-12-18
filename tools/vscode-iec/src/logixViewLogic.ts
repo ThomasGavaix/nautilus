@@ -82,7 +82,7 @@ export function routineArgs(ref: string): string[] {
  * before --list (0.23 and older) rejects the flag: say to update rather
  * than show Go's flag error. */
 export function graphFailure(stderr: string, fallback: string): string {
-  if (/flag provided but not defined: -(-)?(list|aois)/.test(stderr)) {
+  if (/flag provided but not defined: -(-)?(list|aois|writes)/.test(stderr)) {
     return "the Logix view needs a newer naut (after 0.23) — run nautilus: Install or Update the naut CLI";
   }
   const line = stderr.trim().split("\n").pop();
@@ -431,16 +431,11 @@ export interface TagUse {
   access?: string; // read | write | read/write | ? | "" (a comment); absent from a naut that predates it
   via?: string; // "alias X" or "target X": the use is of another name for the tag
   name?: string; // what the code writes there when it is not the tag searched
-}
-
-/** What to mark in the diagram for a use: the name the code writes there. */
-export function markedName(u: TagUse, tag: string): string {
-  return u.name || tag;
-}
-
-/** The text of a use in a list: through which name, when not the tag's own. */
-export function useText(u: TagUse): string {
-  return u.via ? `(${u.via}) ${u.text}` : u.text;
+  // What naut works out, so that every list shows a use the same way:
+  writes?: boolean; // it changes the tag, or may
+  mark?: string; // the name to mark in the code here
+  label?: string; // the text, led by the route when the tag is not reached by its own name
+  does?: string; // what it does to the tag, in words
 }
 
 export interface TagRefs {
@@ -448,11 +443,14 @@ export interface TagRefs {
   scope?: string;
   uses: TagUse[];
   truncated?: boolean;
+  groups?: { routine: string; ref: string; uses: TagUse[] }[]; // the uses by routine
+  summary?: string; // what the list holds, in a sentence
 }
 
-/** The uses of a tag. Flags before the positional, as for the others. */
-export function refsArgs(tag: string, scope?: string): string[] {
-  return ["logix", "graph", "--refs", tag, ...(scope ? ["--scope", scope] : []), "-"];
+/** The uses of a tag, ready to list (grouped, summed up; with writesOnly,
+ * only those that write it). Flags before the positional, as for the others. */
+export function refsArgs(tag: string, scope?: string, writesOnly?: boolean): string[] {
+  return ["logix", "graph", "--refs", tag, ...(scope ? ["--scope", scope] : []), ...(writesOnly ? ["--writes"] : []), "-"];
 }
 
 export interface TagPick {
@@ -480,38 +478,21 @@ export function tagPicks(o: Outline): TagPick[] {
   ];
 }
 
-/** The uses grouped by routine, in the order found. */
-export function groupUses(uses: TagUse[]): { routine: string; ref: string; uses: TagUse[] }[] {
-  const out: { routine: string; ref: string; uses: TagUse[] }[] = [];
-  for (const u of uses) {
-    const last = out[out.length - 1];
-    if (last && last.ref === u.ref) last.uses.push(u);
-    else out.push({ routine: u.routine, ref: u.ref, uses: [u] });
-  }
-  return out;
-}
-
-/** Does the use change the tag? A write, both, or an instruction whose
- * direction is not known (it may). */
-export function writesTag(u: TagUse): boolean {
-  return u.access === "write" || u.access === "read/write" || u.access === "?";
-}
-
-/** How a list shows what a use does to the tag: a codicon and a word. */
-export function accessIcon(access: string | undefined): { icon: string; label: string } {
+/** The codicon for what a use does to the tag (the words come from naut). */
+export function accessIcon(access: string | undefined): string {
   switch (access) {
     case "read":
-      return { icon: "eye", label: "reads" };
+      return "eye";
     case "write":
-      return { icon: "edit", label: "writes" };
+      return "edit";
     case "read/write":
-      return { icon: "arrow-swap", label: "reads and writes" };
+      return "arrow-swap";
     case "?":
-      return { icon: "question", label: "direction not known" };
+      return "question";
     case "":
-      return { icon: "comment", label: "named in a comment" };
+      return "comment";
   }
-  return { icon: "circle-outline", label: "" };
+  return "circle-outline";
 }
 
 /** What a vscode://joyauto.vscode-iec/open link asks for: a routine of an
@@ -554,10 +535,3 @@ export function stepIndex(at: number, count: number, delta: 1 | -1): number {
   return (at + delta + count) % count;
 }
 
-/** "3 uses in 2 routines", or what was asked for when nothing is found. */
-export function refsSummary(r: TagRefs): string {
-  if (!r.uses.length) return "no use found in the programs (Add-On Instruction bodies are not searched)";
-  const n = groupUses(r.uses).length;
-  const more = r.truncated ? " — list cut short" : "";
-  return `${r.uses.length} use${r.uses.length === 1 ? "" : "s"} in ${n} routine${n === 1 ? "" : "s"}${more}`;
-}

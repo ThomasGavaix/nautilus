@@ -9,16 +9,11 @@ import {
   TreeNode,
   descriptionMap,
   buildTree,
-  groupUses,
   stepIndex,
   accessIcon,
-  writesTag,
-  markedName,
-  useText,
   parseOpenLink,
   openLinkUse,
   refsArgs,
-  refsSummary,
   tagPicks,
   drawable,
   aoiOf,
@@ -376,22 +371,6 @@ test("the uses query puts its flags before the positional, scope only for a prog
   assert.deepEqual(refsArgs("Motor", "Program:P"), ["logix", "graph", "--refs", "Motor", "--scope", "Program:P", "-"]);
 });
 
-test("uses are grouped by routine and summarised, saying so when the list is cut", () => {
-  const u = (ref: string, where: string) => ({ ref, kind: "rung", where, text: "", line: 1, routine: ref.slice(8) });
-  const uses = [u("Program:P/A", "rung 1"), u("Program:P/A", "rung 4"), u("Program:P/B", "rung 0")];
-  assert.deepEqual(groupUses(uses).map((g) => [g.routine, g.uses.length]), [["P/A", 2], ["P/B", 1]]);
-  assert.equal(refsSummary({ tag: "T", uses }), "3 uses in 2 routines");
-  assert.equal(refsSummary({ tag: "T", uses: uses.slice(0, 1), truncated: true }), "1 use in 1 routine — list cut short");
-  assert.match(refsSummary({ tag: "T", uses: [] }), /no use found/);
-});
-
-test("accessIcon says what a use does, and copes with a naut that gives no access", () => {
-  assert.deepEqual(accessIcon("write"), { icon: "edit", label: "writes" });
-  assert.equal(accessIcon("read/write").label, "reads and writes");
-  assert.equal(accessIcon("").icon, "comment");
-  assert.deepEqual(accessIcon(undefined), { icon: "circle-outline", label: "" });
-});
-
 test("an open link names a routine and a place, and says what is wrong when it does not", () => {
   const ok = parseOpenLink("/open", "routine=AOI%3AMover%2FLogic&line=10&tag=ons_init&file=%2Fp%2Fa.L5X");
   assert.deepEqual(ok, { file: "/p/a.L5X", routine: "AOI:Mover/Logic", where: "line 10", tag: "ons_init" });
@@ -405,18 +384,15 @@ test("an open link names a routine and a place, and says what is wrong when it d
   assert.equal(openLinkUse({ routine: "R" }, "Program:P/R"), undefined);
 });
 
-test("writesTag keeps the uses that may change the tag", () => {
-  const u = (access?: string) => ({ ref: "r", kind: "rung", where: "rung 1", text: "", line: 1, routine: "r", access });
-  assert.deepEqual(["write", "read/write", "?", "read", "", undefined].map((a) => writesTag(u(a))), [true, true, true, false, false, false]);
+test("accessIcon picks the icon of what a use does, and copes with a naut that gives no access", () => {
+  assert.equal(accessIcon("write"), "edit");
+  assert.equal(accessIcon("read/write"), "arrow-swap");
+  assert.equal(accessIcon(""), "comment");
+  assert.equal(accessIcon(undefined), "circle-outline");
 });
 
-test("a use through an alias is marked and listed under the name the code writes", () => {
-  const direct = { ref: "r", kind: "rung", where: "rung 1", text: "XIC(Panel)", line: 1, routine: "r" };
-  const alias = { ...direct, text: "XIC(Start)", via: "alias Start", name: "Start" };
-  assert.equal(markedName(direct, "Panel"), "Panel");
-  assert.equal(markedName(alias, "Panel"), "Start");
-  assert.equal(useText(direct), "XIC(Panel)");
-  assert.equal(useText(alias), "(alias Start) XIC(Start)");
+test("refsArgs asks naut for the writes only when told to", () => {
+  assert.deepEqual(refsArgs("Run", "Program:P", true), ["logix", "graph", "--refs", "Run", "--scope", "Program:P", "--writes", "-"]);
 });
 
 test("stepIndex goes round the uses in both directions", () => {
