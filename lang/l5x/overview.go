@@ -23,8 +23,9 @@ type tagActivity struct {
 	readers, writers      map[string]int // routine -> places
 }
 
-// activity is the use of every declared tag, over the programs.
-func activity(f *File) map[string]*tagActivity {
+// activity is the use of every declared tag, over the programs, or over one
+// routine when ref names it ("Program:P/Routine").
+func activity(f *File, ref string) map[string]*tagActivity {
 	out := map[string]*tagActivity{}
 	declare := func(scope string, tags []*Tag) {
 		for _, t := range tags {
@@ -49,7 +50,7 @@ func activity(f *File) map[string]*tagActivity {
 		return nil
 	}
 	walkUnits(f, false, func(u codeUnit) bool {
-		if u.kind == "step" {
+		if u.kind == "step" || ref != "" && !strings.EqualFold(u.ref, ref) {
 			return true
 		}
 		reads, writes := map[*tagActivity]bool{}, map[*tagActivity]bool{}
@@ -260,7 +261,7 @@ func OverviewText(f *File, program string) (string, error) {
 		}
 	}
 
-	act := activity(f)
+	act := activity(f, "")
 	var inputs, outputs, exchanges []*tagActivity
 	for _, a := range act {
 		if a.scope != "" && !strings.EqualFold(a.scope, prog.Name) {

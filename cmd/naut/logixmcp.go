@@ -43,6 +43,7 @@ func mcpSchema(required []string, props ...string) map[string]any {
 var mcpTools = []mcpTool{
 	{"project", "The controller's structure: tasks, programs, every routine with its language, Add-On Instructions and I/O modules. Start here.", mcpSchema(nil)},
 	{"overview", "Start here after project: how the tasks schedule the programs and, for one program, its routines as the main routine calls them with a line saying what each is, and what it exchanges with the outside (tags only read, tags only written, exchange structures with who writes and reads them).", mcpSchema(nil, "program", "a program's name, as listed by project; omit for the programs of the controller")},
+	{"summary", "What one routine does without reading it: what calls it and what it calls, the tags it writes (and who else reads them), reads (and who writes them), and both. Use it to choose what to read next.", mcpSchema([]string{"ref"}, "ref", "the routine, e.g. \"Program:Main/MainRoutine\" as listed by project")},
 	{"routine", "Routines as text: ladder rungs (with comments), structured text, or an SFC's steps, transitions and actions.", mcpSchema([]string{"ref"}, "ref", "the routine, e.g. \"Program:Main/MainRoutine\" as listed by project; several separated by commas")},
 	{"search_tags", "Find tags by part of their name or description.", mcpSchema([]string{"query"}, "query", "text to look for, case ignored")},
 	{"tag_uses", "Where a tag is used, each use marked read or write: ladder rungs, ST lines, SFC steps, transitions and actions, FBD elements. With member, only that member (uses of the whole tag, which reach it, are listed too). With scope \"AOI:<name>\", a parameter or local tag inside that Add-On Instruction.", mcpSchema([]string{"tag"}, "tag", "the tag's name", "scope", "\"Program:<name>\" for a program's own tag; \"AOI:<name>\" for a parameter or local tag of an Add-On Instruction; omit for a controller tag (or a program tag whose name is unique)", "member", "one member of the tag, e.g. \"really_done\", \"Result.fit_ok\" or \"[6].PRE\"")},
@@ -216,6 +217,43 @@ func programsWithTag(f *l5x.File, name string) []string {
 	return out
 }
 
+// callsText lists the calls: with ref, one routine's callers and callees as
+// "from -> to"; without, one line per caller listing its callees, the
+// program of a routine given once.
+func callsText(calls []l5x.Call, ref string) string {
+	if ref != "" {
+		var out []string
+		for _, c := range calls {
+			if strings.EqualFold(c.From, ref) || strings.EqualFold(c.To, ref) {
+				out = append(out, c.From+" -> "+c.To)
+			}
+		}
+		sort.Strings(out)
+		if len(out) == 0 {
+			return "no JSR call found"
+		}
+		return strings.Join(out, "\n")
+	}
+	if len(calls) == 0 {
+		return "no JSR call found"
+	}
+	var order []string
+	by := map[string][]string{}
+	for _, c := range calls {
+		if _, ok := by[c.From]; !ok {
+			order = append(order, c.From)
+		}
+		scope, _, _ := strings.Cut(c.From, "/")
+		by[c.From] = append(by[c.From], strings.TrimPrefix(c.To, scope+"/"))
+	}
+	var b strings.Builder
+	b.WriteString("caller -> callees (same program unless written in full)\n")
+	for _, from := range order {
+		fmt.Fprintf(&b, "%s -> %s\n", from, strings.Join(by[from], ", "))
+	}
+	return b.String()
+}
+
 func mcpCall(f *l5x.File, journal string, live *liveSource, name string, args map[string]string) (string, error) {
 	switch name {
 	case "history":
@@ -291,6 +329,8 @@ func mcpCall(f *l5x.File, journal string, live *liveSource, name string, args ma
 		}
 		text, err := l5x.SFCText(f, args["ref"], lookup)
 		return note + text, err
+	case "summary":
+		return l5x.DigestText(f, args["ref"])
 	case "overview":
 		return l5x.OverviewText(f, args["program"])
 	case "aoi":
@@ -301,18 +341,7 @@ func mcpCall(f *l5x.File, journal string, live *liveSource, name string, args ma
 		}
 		return tagUsesText(f, journal, args["tag"], args["scope"], args["member"]), nil
 	case "calls":
-		ref := args["ref"]
-		var out []string
-		for _, c := range l5x.Calls(f) {
-			if ref == "" || strings.EqualFold(c.From, ref) || strings.EqualFold(c.To, ref) {
-				out = append(out, c.From+" -> "+c.To)
-			}
-		}
-		sort.Strings(out)
-		if len(out) == 0 {
-			return "no JSR call found", nil
-		}
-		return strings.Join(out, "\n"), nil
+		return callsText(l5x.Calls(f), args["ref"]), nil
 	}
 	return "", fmt.Errorf("unknown tool %q", name)
 }

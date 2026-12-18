@@ -90,3 +90,31 @@ func between(s, from, to string) string {
 	}
 	return s[i:j]
 }
+
+func TestDigestText(t *testing.T) {
+	f, err := Parse([]byte(overviewSrc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, err := DigestText(f, "Program:Main/Sub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Program:Main/Sub (ST, 3 lines) — Fills the exchange",
+		"Called by Run, Loop",
+		"Calls Loop",
+		"Exch_PC : Exch_Data (1) — read by Main/Run",
+		"Local : DINT (1) — written by Main/Alone, Main/Run", // read here, written elsewhere
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "StartPB") {
+		t.Errorf("a tag this routine does not use is not listed:\n%s", text)
+	}
+	if _, err := DigestText(f, "Program:Main/Nope"); err == nil {
+		t.Error("an unknown routine is an error")
+	}
+}

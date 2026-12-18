@@ -191,3 +191,21 @@ func TestLogixMCPExternalWriter(t *testing.T) {
 		t.Errorf("no journal, no note:\n%s", got)
 	}
 }
+
+func TestCallsText(t *testing.T) {
+	calls := []l5x.Call{
+		{From: "Program:P/Main", To: "Program:P/A"},
+		{From: "Program:P/Main", To: "Program:P/B"},
+		{From: "Program:P/A", To: "Program:P/C"},
+	}
+	got := callsText(calls, "")
+	if !strings.Contains(got, "Program:P/Main -> A, B\n") || !strings.Contains(got, "Program:P/A -> C\n") {
+		t.Errorf("one line per caller:\n%s", got)
+	}
+	if got := callsText(calls, "Program:P/A"); got != "Program:P/A -> Program:P/C\nProgram:P/Main -> Program:P/A" {
+		t.Errorf("one routine:\n%s", got)
+	}
+	if got := callsText(nil, ""); got != "no JSR call found" {
+		t.Errorf("no call: %q", got)
+	}
+}
