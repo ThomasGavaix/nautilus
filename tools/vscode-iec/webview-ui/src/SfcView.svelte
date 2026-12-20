@@ -21,6 +21,8 @@
 		layoutSfc,
 		fitLabel,
 		ASSOC_GAP,
+		assocRows,
+		CODE_LINE_H,
 		stepAtPoint,
 		nextStepInitial,
 		joinCandidates,
@@ -107,7 +109,9 @@
 		}
 	}
 
-	const layout = $derived(layoutSfc(model));
+	// Read-only, the chart carries the actions' code; editing keeps one line a row.
+	const codeOf = $derived(editable ? undefined : (target: string) => actionFor(target)?.body ?? '');
+	const layout = $derived(layoutSfc(model, codeOf));
 	const diagsByLine = $derived.by(() => {
 		const m = new Map<number, Diag[]>();
 		for (const d of diags) {
@@ -211,8 +215,16 @@
 		const r = el.getBoundingClientRect();
 		return { x: r.left, y: below ? r.bottom : r.top, w: Math.max(r.width, minW) };
 	};
+	// A read-only chart has no editor, so a double click shows the code instead.
+	let peek = $state<{ title: string; code: string } | null>(null);
+	function peekActions(title: string, names: string[]) {
+		const code = names.map((n) => actionFor(n)).filter((a) => !!a).map((a) => `ACTION ${a.name}\n${a.body.trim()}`);
+		if (code.length) peek = { title, code: code.join('\n\n') };
+	}
+
 	function renameStep(ev: Event, p: PlacedStep) {
 		ev.stopPropagation();
+		if (!editable) return peekActions(p.step.name, (p.step.actions ?? []).map((a) => a.target));
 		renameStepAt(p.step, atRect(ev.currentTarget as Element, 90));
 	}
 	function renameStepAt(step: SfcStep, at: At) {
@@ -344,6 +356,10 @@
 	 * column always edits the line. */
 	function openAssoc(ev: Event, step: SfcStep, i: number) {
 		const a = step.actions![i];
+		if (!editable) {
+			ev.stopPropagation();
+			return peekActions(step.name, [a.target]);
+		}
 		const onQualifier = !!(ev.target as Element | null)?.classList?.contains('assocq');
 		if (!onQualifier && (actionFor(a.target) || isNewAction(a.target))) editActionBody(ev, a.target);
 		else editAssoc(ev, step, i);
@@ -1274,6 +1290,7 @@ if ((ev.key === 'Enter' || ev.key === 'F2') && !ev.ctrlKey && !ev.metaKey && !ev
 				{/if}
 
 				{#if (p.step.actions?.length ?? 0) > 0 || editable}
+					{@const rows = assocRows(p.step, codeOf)}
 					<g class="assoctable" transform="translate({p.w + ASSOC_GAP}, 0)">
 						{#each p.step.actions ?? [] as a, i (i)}
 							{@const isAction = !!actionFor(a.target)}
@@ -1288,16 +1305,19 @@ if ((ev.key === 'Enter' || ev.key === 'F2') && !ev.ctrlKey && !ev.metaKey && !ev
 								data-vscode-context={isAction ? undefined : tagContext(assocTag(a.target))}
 								data-xref={isAction ? undefined : a.target} data-xref-line={p.step.line} data-xref-end={p.step.endLine ?? p.step.line}
 								class:selected={isSelAssoc(p.id, i)}
-								transform="translate(0, {i * 16})"
+								transform="translate(0, {rows[i].y})"
 								onclick={(e) => selectAssoc(e, p.id, i)}
 								ondblclick={(e) => openAssoc(e, p.step, i)}
 							>
 								<title>{isAction
-										? `ACTION ${a.target} — dblclick to edit its ST body (on the qualifier: the association)`
+										? editable ? `ACTION ${a.target} — dblclick to edit its ST body (on the qualifier: the association)` : `ACTION ${a.target} — dblclick to read it`
 										: isNew
 											? `no ACTION or variable named ${a.target} yet — dblclick to write ACTION ${a.target}'s body (on the qualifier: the association)`
 											: `${a.qualifier} ${a.target}${a.time ? '(' + a.time + ')' : ''}${descTail(a.target)}`}</title>
-								<rect x="0" y="1" width={p.assocW} height="15" class="assocbg" />
+								<rect x="0" y="1" width={p.assocW} height={rows[i].h - 1} class="assocbg" />
+								{#each rows[i].code as line, n (n)}
+									<text x="8" y={16 + CODE_LINE_H * n + 10} class="assoccode" xml:space="preserve">{line}</text>
+								{/each}
 								<text x="4" y="11" class="assocq">{a.qualifier}</text>
 								<text x="26" y="11" class="assoctarget" class:isaction={isAction} class:isnew={isNew}>{a.target}{a.time ? `(${a.time})` : ''}{#if showVal && !isAction && liveForced(a.target)}<tspan class="nx-forced-mark" dx="4">F</tspan>{/if}</text>
 								{#if editable}
@@ -1366,6 +1386,13 @@ if ((ev.key === 'Enter' || ev.key === 'F2') && !ev.ctrlKey && !ev.metaKey && !ev
 </div>
 
 <svelte:window onpointermove={onPointerMove} onpointerup={onPointerUp} onkeydown={onWindowEscape} />
+
+{#if peek}
+	<div class="peek">
+		<div class="peekhead"><span>{peek.title}</span><button onclick={() => (peek = null)} aria-label="Close">✕</button></div>
+		<pre>{peek.code}</pre>
+	</div>
+{/if}
 
 <style>
 	.wrap {
@@ -1530,6 +1557,12 @@ if ((ev.key === 'Enter' || ev.key === 'F2') && !ev.ctrlKey && !ev.metaKey && !ev
 	}
 	.assocrow.selected .assocbg {
 		fill: var(--nx-sel-bg);
+	}
+	.assoccode {
+		font-size: 10px;
+		font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
+		fill: var(--vscode-editor-foreground, #ccc);
+		white-space: pre;
 	}
 	.assocq {
 		font-family: var(--nx-mono);
@@ -1811,5 +1844,38 @@ if ((ev.key === 'Enter' || ev.key === 'F2') && !ev.ctrlKey && !ev.metaKey && !ev
 	}
 	.mini:hover {
 		border-color: var(--nx-accent);
+	}
+	.peek {
+		position: fixed;
+		right: 12px;
+		bottom: 12px;
+		max-width: min(520px, 70vw);
+		max-height: 45vh;
+		display: flex;
+		flex-direction: column;
+		z-index: 30;
+		background: var(--vscode-editorWidget-background, #252526);
+		color: var(--vscode-editorWidget-foreground, #ccc);
+		border: 1px solid var(--vscode-editorWidget-border, #454545);
+		border-radius: 4px;
+	}
+	.peekhead {
+		display: flex;
+		justify-content: space-between;
+		gap: 16px;
+		padding: 4px 8px;
+		font-weight: 600;
+	}
+	.peekhead button {
+		background: none;
+		border: 0;
+		color: inherit;
+		cursor: pointer;
+	}
+	.peek pre {
+		margin: 0;
+		padding: 4px 12px 10px;
+		overflow: auto;
+		font-family: var(--vscode-editor-font-family, ui-monospace, monospace);
 	}
 </style>

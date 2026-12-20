@@ -123,6 +123,7 @@ export type PlacedStep = {
 	h: number;
 	/** Width of the action table drawn right of the box (assocTableWidth). */
 	assocW: number;
+	assocH?: number;
 	rank: number;
 	col: number;
 	pinned: boolean;
@@ -278,7 +279,38 @@ export function assocTableWidth(s: SfcStep): number {
 	return w;
 }
 
-export function assocTableHeight(s: SfcStep): number {
+// An action's code, written in its box as Logix Designer does. Long lines and
+// long bodies are cut: a double click reads the whole body.
+export const CODE_LINE_H = 13;
+const CODE_CHAR_W = 6.2;
+const CODE_MAX_LINES = 12;
+const CODE_MAX_CHARS = 60;
+
+/** The code to draw under an association; empty for none. */
+export type CodeOf = (target: string) => string;
+
+export function codeLines(body: string): string[] {
+	const lines = body.split('\n').filter((l) => l.trim() !== '');
+	const cut = lines.map((l) => (l.length > CODE_MAX_CHARS ? l.slice(0, CODE_MAX_CHARS - 1) + '…' : l));
+	return cut.length > CODE_MAX_LINES ? [...cut.slice(0, CODE_MAX_LINES - 1), '…'] : cut;
+}
+
+/** Where each association row of a step starts, and the code under it. */
+export function assocRows(s: SfcStep, codeOf?: CodeOf): { y: number; h: number; code: string[] }[] {
+	let y = 0;
+	return (s.actions ?? []).map((a) => {
+		const code = codeOf ? codeLines(codeOf(a.target)) : [];
+		const row = { y, h: G.ASSOC_ROW_H + (code.length ? code.length * CODE_LINE_H + 4 : 0), code };
+		y += row.h;
+		return row;
+	});
+}
+
+export function assocTableHeight(s: SfcStep, codeOf?: CodeOf): number {
+	if (codeOf) {
+		const rows = assocRows(s, codeOf);
+		return rows.length === 0 ? 0 : rows.reduce((h, r) => h + r.h, 6);
+	}
 	const n = s.actions?.length ?? 0;
 	return n === 0 ? 0 : n * G.ASSOC_ROW_H + 6;
 }
@@ -309,7 +341,7 @@ const NAME_CHAR_W = 6.2;
 
 /** Where the jump glyph in `slot` (0 = first) under step `p` is centred. */
 export function jumpY(p: PlacedStep, slot: number): number {
-	const below = Math.max(p.h + JUMP_DROP, assocTableHeight(p.step) + G.ASSOC_ROW_H + JUMP_BELOW_TABLE);
+	const below = Math.max(p.h + JUMP_DROP, (p.assocH ?? assocTableHeight(p.step)) + G.ASSOC_ROW_H + JUMP_BELOW_TABLE);
 	return p.y + below + slot * JUMP_PITCH;
 }
 
@@ -405,13 +437,30 @@ function isForward(t: SfcTransition, rankOf: Map<string, number>): boolean {
  * by deleteStep's breadcrumb philosophy): anchored beside its surviving
  * endpoint when it has one, else collected into a strip along the bottom
  * edge. Pure function of the model; deterministic. */
-export function layoutSfc(model: SfcModel): SfcLayout {
-	const first = placeSfc(model, []);
+export function layoutSfc(model: SfcModel, codeOf?: CodeOf): SfcLayout {
+	const base = codeRoom(model, codeOf);
+	const first = placeSfc(model, base, codeOf);
 	// A step whose loop-backs stack below it can run its jump glyphs into
 	// the forward transition under it (or into a step further down): grow
 	// the gap below that rank by what they need, and lay out again.
 	const extra = jumpRoom(first);
-	return extra.some((e) => e > 0) ? placeSfc(model, extra) : first;
+	if (!extra.some((e) => e > 0)) return first;
+	const ranks = Array.from({ length: Math.max(base.length, extra.length) }, (_, r) => (base[r] ?? 0) + (extra[r] ?? 0));
+	return placeSfc(model, ranks, codeOf);
+}
+
+/** Per rank, how much the gap below it must grow for the code in its action
+ * boxes to end above the labels of the transition midway down that gap. */
+function codeRoom(model: SfcModel, codeOf?: CodeOf): number[] {
+	const extra: number[] = [];
+	if (!codeOf) return extra;
+	const { rankOf } = computeRanksAndColumns(model);
+	for (const s of model.steps ?? []) {
+		const rank = rankOf.get(s.id) ?? 0;
+		const need = 2 * (assocTableHeight(s, codeOf) + FWD_NAME_TOP - G.STEP_H) - (G.RANK_H - G.STEP_H);
+		extra[rank] = Math.max(extra[rank] ?? 0, need, 0);
+	}
+	return Array.from(extra, (e) => e ?? 0);
 }
 
 /** Per rank, how much the gap below it must grow so every jump stack
@@ -458,7 +507,7 @@ function jumpLabelW(r: TransRoute): number {
 }
 
 /** layoutSfc's single pass; `rankExtra[r]` is extra room below rank r. */
-function placeSfc(model: SfcModel, rankExtra: number[]): SfcLayout {
+function placeSfc(model: SfcModel, rankExtra: number[], codeOf?: CodeOf): SfcLayout {
 	const { rankOf, colOf } = computeRanksAndColumns(model);
 	const rankShift = (rank: number) => {
 		let s = 0;
@@ -507,7 +556,9 @@ function placeSfc(model: SfcModel, rankExtra: number[]): SfcLayout {
 		const to = t.to.some((n) => ids.has(stepId(n)));
 		return f !== to;
 	});
-	const maxAssocW = Math.max(ASSOC_MIN_W, ...(model.steps ?? []).map(assocTableWidth));
+	const widthOf = (s: SfcStep) =>
+		Math.max(assocTableWidth(s), ...assocRows(s, codeOf).flatMap((r) => r.code.map((l) => Math.ceil(l.length * CODE_CHAR_W + 16))));
+	const maxAssocW = Math.max(ASSOC_MIN_W, ...(model.steps ?? []).map(widthOf));
 	const colW =
 		noteLane + Math.max(G.COL_W, G.STEP_W + ASSOC_GAP + maxAssocW + 32 + (anchoredOrphan ? CHIP_GAP + G.CHIP_W : 0));
 
@@ -526,7 +577,8 @@ function placeSfc(model: SfcModel, rankExtra: number[]): SfcLayout {
 			y,
 			w: G.STEP_W,
 			h: stepBoxHeight(s),
-			assocW: assocTableWidth(s),
+			assocW: widthOf(s),
+			assocH: assocTableHeight(s, codeOf),
 			rank,
 			col,
 			pinned: !!pin,
@@ -640,7 +692,7 @@ function placeSfc(model: SfcModel, rankExtra: number[]): SfcLayout {
 	let height = G.MARGIN * 2 + G.STEP_H;
 	for (const p of steps) {
 		width = Math.max(width, p.x + p.w + ASSOC_GAP + p.assocW + G.MARGIN);
-		height = Math.max(height, p.y + p.h + G.MARGIN);
+		height = Math.max(height, p.y + Math.max(p.h, p.assocH ?? 0) + G.MARGIN);
 	}
 	for (const r of trans) {
 		if (r.jump) {

@@ -13,6 +13,10 @@ import {
 	diffSfc,
 	joinCandidates,
 	layoutSfc,
+	normalizeSfc,
+	codeLines,
+	assocRows,
+	assocTableHeight,
 	ASSOC_GAP,
 	stepAtPoint,
 	nextStepInitial,
@@ -697,4 +701,25 @@ test('layoutSfc: a bar labelled over its own left run stops its labels short of 
 	assert.equal(fitLabel('abcdef', 4), 'abc…');
 	assert.equal(fitLabel('abc', 4), 'abc');
 	assert.equal(fitLabel('abc', undefined), 'abc');
+});
+
+test('action code: drawn under its row, long bodies cut, and the ranks make room for it', () => {
+	const body = Array.from({ length: 20 }, (_, i) => `x${i} := ${i};`).join('\n\n');
+	assert.equal(codeLines(body).length, 12);
+	assert.equal(codeLines(body).at(-1), '…');
+	assert.equal(codeLines('y := ' + 'a'.repeat(100))[0].length, 60);
+	const step = (id: string, actions: { qualifier: string; target: string }[]) => ({ id: stepId(id), name: id, initial: id === 'a', actions, line: 1, endLine: 1 });
+	const m = {
+		name: 'c',
+		steps: [step('a', [{ qualifier: 'N', target: 'A' }, { qualifier: 'N', target: 'B' }]), step('b', [])],
+		trans: [{ id: 't', from: ['a'], to: ['b'], cond: 'go', kind: 'normal', line: 1 }],
+	};
+	const model = normalizeSfc(m as never);
+	const codeOf = () => body;
+	const rows = assocRows(model.steps![0], codeOf);
+	assert.equal(rows[1].y, rows[0].h);
+	const lay = layoutSfc(model, codeOf);
+	const route = lay.trans[0];
+	assert.ok(route.condY >= lay.steps[0].y + assocTableHeight(model.steps![0], codeOf), 'the code ends above the condition');
+	assert.equal(layoutSfc(model).steps[1].y < lay.steps[1].y, true);
 });
