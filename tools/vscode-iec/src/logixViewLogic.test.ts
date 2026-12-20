@@ -29,6 +29,7 @@ import {
   routinePicks,
   routineTitle,
   viewOf,
+  openActionOf,
 } from "./logixViewLogic";
 
 // Modelled on `naut logix graph --list lang/l5x/testdata/logixview.L5X`,
@@ -412,4 +413,11 @@ test("descriptionMap: a program tag shadows a controller tag, member comments ar
   };
   assert.deepStrictEqual(descriptionMap(o, "Program:P/Main"), { level: "local level", "t1.dn": "done" });
   assert.strictEqual(descriptionMap(o, "AOI:A/Logic").level, "plant level");
+});
+
+test("openActionOf reads the message the SFC view really sends", () => {
+  const sent = { type: "sfcEdit", op: { type: "openAction", title: "E2", code: "ACTION A2\nx := 1;" } };
+  assert.deepEqual(openActionOf(sent), { title: "E2", code: "ACTION A2\nx := 1;" });
+  assert.equal(openActionOf({ type: "sfcEdit", op: { type: "renameStep" } }), undefined);
+  assert.equal(openActionOf(undefined), undefined);
 });

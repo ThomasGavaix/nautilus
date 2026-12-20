@@ -535,3 +535,11 @@ export function stepIndex(at: number, count: number, delta: 1 | -1): number {
   return (at + delta + count) % count;
 }
 
+
+/** The chart's request to show an action's code. The SFC view sends it in
+ * the envelope of its edits. */
+export function openActionOf(msg: unknown): { title: string; code: string } | undefined {
+  const m = msg as { type?: string; op?: { type?: string; title?: unknown; code?: unknown } } | undefined;
+  if (m?.type !== "sfcEdit" || m.op?.type !== "openAction") return undefined;
+  return { title: String(m.op.title ?? "action"), code: String(m.op.code ?? "") };
+}

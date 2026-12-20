@@ -47,6 +47,7 @@ import {
   openLinkUse,
   refsArgs,
   tagPicks,
+  openActionOf,
 } from "./logixViewLogic";
 
 /** Where the view's L5X comes from: a file now, an upload later. */
@@ -556,9 +557,10 @@ class RoutinePanels implements vscode.Disposable {
       if (panel.active) this.focus(key, aoi, sourceOf);
     });
     this.focus(key, aoi, sourceOf);
-    const msgSub = panel.webview.onDidReceiveMessage((msg: { type?: string; title?: string; code?: string }) => {
+    const msgSub = panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
       // An SFC action's code, beside the chart.
-      if (msg?.type === "openAction") return void this.openCode(key, msg.title ?? "action", msg.code ?? "");
+      const open = openActionOf(msg);
+      if (open) return void this.openCode(key, open.title, open.code);
       // Read-only and scoped: no live write from here, whatever arrives.
       if (readOnlyDiagramMessage(panel, msg)) return;
       if (msg?.type === "toggleLive") void vscode.commands.executeCommand("nautilus.liveValues.toggle");
