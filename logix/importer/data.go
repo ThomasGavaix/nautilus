@@ -2,6 +2,7 @@ package importer
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -14,6 +15,58 @@ import (
 // carries its expression with Logix's function names turned into IEC's,
 // CLR(d) is `{ d := 0 }`. A compare with an expression (CMP) is the
 // compare it means, with its sides as IEC expressions.
+//
+// The assignment does not say which instruction it was: ADD(a,b,d) and
+// CPT(d,a+b) are both `{ d := a + b }`, and the writer picks the box from
+// the shape. Where its pick is not the instruction the export had, the
+// assignment names that one: `{ d := a + b (* @logix CPT *) }` (boxMark;
+// logix/writer/box.go reads it).
+
+// boxMark is the pragma that names the instruction of a data box the
+// writer would give back as another one, "" for none. value is what the
+// box computes, before the conversion its store makes. SQR and XPY have
+// none, and come back as the CPT they are: Logix Designer v36 renamed them
+// (SQRT, EXPT), so the name is not the same on every controller.
+func boxMark(m, value string) string {
+	switch m {
+	case "CLR", "NEG", "MOD":
+	case "CPT":
+		// Only a CPT of one operation has the shape of a box of its own.
+		// One marked without need is written as the CPT it is anyway, so
+		// the test leans that way.
+		if e, err := ld.ParseExpr(value); err != nil || !oneOperation(e) {
+			return ""
+		}
+	default:
+		return ""
+	}
+	return " (* @logix " + m + " *)"
+}
+
+// oneOperation reports an expression that is one operand, + - * / of two,
+// or ABS of one: what MOVE, ADD, SUB, MUL, DIV and ABS state.
+func oneOperation(e ld.Expr) bool {
+	operand := func(e ld.Expr) bool {
+		switch x := e.(type) {
+		case *ld.Lit, *ld.Ref:
+			return true
+		case *ld.Call:
+			// A conversion the box makes of an operand (DINT_TO_REAL(a),
+			// TIME_TO_DINT(t.ET)) is the operand to the writer.
+			return len(x.Args) == 1 && strings.Contains(strings.ToUpper(x.Name), "_TO_")
+		}
+		return false
+	}
+	switch x := e.(type) {
+	case *ld.Binary:
+		return strings.Contains("+-*/", x.Op) && operand(x.L) && operand(x.R)
+	case *ld.Call:
+		if strings.EqualFold(x.Name, "ABS") && len(x.Args) == 1 {
+			return operand(x.Args[0])
+		}
+	}
+	return operand(e)
+}
 
 // dataInstr lowers one data instruction to an assignment element, or
 // reports that this one has no mapping.
@@ -26,7 +79,7 @@ func (rt *routine) dataInstr(in *l5x.Instr) (string, *refusal) {
 		}
 	}
 	args := in.Args
-	pragma := "" // a comment the writer reads back (SIZE)
+	pragma := "" // a comment the writer reads back (SIZE, boxMark)
 	need := func(n int) *refusal {
 		if len(args) != n {
 			return refuse(m, "%d operands", len(args))
@@ -40,7 +93,7 @@ func (rt *routine) dataInstr(in *l5x.Instr) (string, *refusal) {
 		if err := need(2); err != nil {
 			return "", err
 		}
-		src, err := rt.exprOperand(args[0])
+		src, err := rt.constOperand(args[0], args[1])
 		if err != nil {
 			return "", err
 		}
@@ -49,11 +102,15 @@ func (rt *routine) dataInstr(in *l5x.Instr) (string, *refusal) {
 		if err := need(3); err != nil {
 			return "", err
 		}
-		a, err := rt.arithOperand(args[0])
+		ofA, ofB := []string{args[1], args[2]}, []string{args[0], args[2]}
+		if m == "XPY" {
+			ofA, ofB = powerTypes, powerTypes
+		}
+		a, err := rt.arithOperand(args[0], ofA...)
 		if err != nil {
 			return "", err
 		}
-		b, err := rt.arithOperand(args[1])
+		b, err := rt.arithOperand(args[1], ofB...)
 		if err != nil {
 			return "", err
 		}
@@ -73,7 +130,7 @@ func (rt *routine) dataInstr(in *l5x.Instr) (string, *refusal) {
 		if err := need(2); err != nil {
 			return "", err
 		}
-		a, err := rt.arithOperand(args[0])
+		a, err := rt.arithOperand(args[0], args[1])
 		if err != nil {
 			return "", err
 		}
@@ -127,14 +184,15 @@ func (rt *routine) dataInstr(in *l5x.Instr) (string, *refusal) {
 		// A CPT with a real in it is computed in REAL on Logix: its DINT
 		// operands convert (iecExpr, #782).
 		if e, perr := ld.ParseExpr(args[1]); perr == nil {
+			rt.exprTypes = append(exprOperands(e), args[0])
 			for _, o := range exprOperands(e) {
 				if rt.realOperandIs(o) {
-					rt.realExpr = true
+					rt.realExpr, rt.exprTypes = true, []string{o}
 				}
 			}
 		}
 		v, err := rt.logixExpr(args[1])
-		rt.realExpr = false
+		rt.realExpr, rt.exprTypes = false, nil
 		if err != nil {
 			return "", err
 		}
@@ -149,7 +207,7 @@ func (rt *routine) dataInstr(in *l5x.Instr) (string, *refusal) {
 	if err != nil {
 		return "", err
 	}
-	if timeMember(rt.operandType(target), t) && rt.im.timerRun[strings.ToLower(baseOf(target))] {
+	if timeMember(rt.operandType(target), t) && (rt.im.timerRun[strings.ToLower(baseOf(target))] || rt.hiddenTag(baseOf(target))) {
 		// nautilus's TON/TOF computes ET, and takes PT from its call, every
 		// scan: a write to either would be lost (#793). Logix lets a rung
 		// set ACC or PRE of a running timer.
@@ -157,6 +215,9 @@ func (rt *routine) dataInstr(in *l5x.Instr) (string, *refusal) {
 			return "", refuse("timer", "%s: written while a TON/TOF runs %s; a nautilus timer has no settable elapsed time (ET counts from IN alone), so the write would be lost; to restart it, drop its IN for a scan; to carry time across a stop, keep it in a TIME or DINT variable of your own and compare that", target, baseOf(target))
 		}
 		return "", refuse("timer", "%s: written while a TON/TOF runs %s; nautilus's timer takes PT from its call every scan, so the write would be lost; give the preset through the call (PT := a variable the logic sets)", target, baseOf(target))
+	}
+	if pragma == "" {
+		pragma = boxMark(m, value)
 	}
 	if conv := rt.storeConversion(m, args, target, t); conv != "" {
 		value = conv + "(" + value + ")"
@@ -176,7 +237,8 @@ func (rt *routine) dataInstr(in *l5x.Instr) (string, *refusal) {
 // bare assignment and does not narrow the second, so the import writes the
 // conversion; the writer folds it back into the box. The result's type is
 // REAL when an operand is, else the widest operand that names a tag (an
-// integer literal is read at the destination's width).
+// integer literal is read at the destination's width, a negative one at the
+// type constOperand gives it).
 func (rt *routine) storeConversion(m string, args []string, target, rendered string) string {
 	var srcs []string
 	switch m {
@@ -184,6 +246,7 @@ func (rt *routine) storeConversion(m string, args []string, target, rendered str
 		srcs = args[:1]
 	case "ADD", "SUB", "MUL", "DIV", "MOD":
 		srcs = args[:2]
+	case "CLR": // its 0 needs one only into a timer's PRE
 	case "CPT":
 		// The expression's operands: tags and literals, as they appear.
 		e, err := ld.ParseExpr(args[1])
@@ -193,6 +256,16 @@ func (rt *routine) storeConversion(m string, args []string, target, rendered str
 		srcs = exprOperands(e)
 	default:
 		return ""
+	}
+	// typeOf is srcType, with the type a negative constant is written with.
+	typeOf := func(i int) string {
+		if t := rt.srcType(srcs[i]); t != "" || !strings.HasPrefix(srcs[i], "-") {
+			return t
+		}
+		others := append(slices.Delete(slices.Clone(srcs), i, i+1), target)
+		lit, _ := rt.constOperand(srcs[i], others...)
+		t, _, _ := strings.Cut(lit, "#")
+		return t
 	}
 	dst := rt.operandType(target)
 	if dst == "TIME" {
@@ -228,8 +301,11 @@ func (rt *routine) storeConversion(m string, args []string, target, rendered str
 		// only up to 16 bits (REAL's mantissa); a box storing a DINT or a
 		// LINT into one writes the conversion (#782).
 		name, w := "", 0
-		for _, a := range srcs {
+		for i, a := range srcs {
 			t := rt.operandType(a)
+			if t == "" {
+				t = typeOf(i)
+			}
 			if t == "REAL" || t == "LREAL" || t == "TIME" {
 				return ""
 			}
@@ -246,8 +322,8 @@ func (rt *routine) storeConversion(m string, args []string, target, rendered str
 		return ""
 	}
 	from := ""
-	for _, a := range srcs {
-		t := rt.srcType(a)
+	for i, a := range srcs {
+		t := typeOf(i)
 		if t == "" && numLit.MatchString(a) && !fitsInt(a, dst) {
 			// An integer literal the destination cannot hold is a DINT:
 			// MOV(70000,i) keeps the low 16 bits on the controller.
@@ -432,8 +508,8 @@ func intLiteral(a string) bool {
 // the DINT of milliseconds Logix holds, TIME_TO_DINT(t.ET), since a TIME
 // does not mix with an integer (#793). The writer reads it back as the
 // member.
-func (rt *routine) arithOperand(a string) (string, *refusal) {
-	r, err := rt.exprOperand(a)
+func (rt *routine) arithOperand(a string, others ...string) (string, *refusal) {
+	r, err := rt.constOperand(a, others...)
 	if err == nil && timeMember(rt.operandType(a), r) {
 		return "TIME_TO_DINT(" + r + ")", nil
 	}
@@ -477,6 +553,26 @@ func (rt *routine) realOperand(a, rendered string, others []string) string {
 	return rendered
 }
 
+// constOperand is exprOperand with a negative constant as the typed literal
+// ladder takes (cmpLit): of the type of the first of others that has one, a
+// box's other operand ahead of its destination.
+func (rt *routine) constOperand(a string, others ...string) (string, *refusal) {
+	if !numLit.MatchString(a) {
+		return rt.exprOperand(a)
+	}
+	typ := ""
+	for _, o := range others {
+		if typ = rt.operandType(o); typ != "" {
+			break
+		}
+	}
+	return cmpLit(a, typ)
+}
+
+// powerTypes make a negative constant of ** a REAL: an integer one would
+// make nautilus's power an LREAL, which no REAL takes.
+var powerTypes = []string{"0.0"}
+
 // exprOperand renders one instruction operand: a literal as is, a
 // reference rewritten.
 func (rt *routine) exprOperand(a string) (string, *refusal) {
@@ -510,7 +606,21 @@ func (rt *routine) logixExpr(src string) (string, *refusal) {
 func (rt *routine) iecExpr(e ld.Expr) (ld.Expr, *refusal) {
 	switch x := e.(type) {
 	case *ld.Lit:
-		return x, nil
+		if strings.EqualFold(x.Text, "TRUE") || strings.EqualFold(x.Text, "FALSE") {
+			if rt.sc.lookup(x.Text) != nil {
+				// Logix reads the tag; nautilus's text would read the literal:
+				// the rung stays as its Logix text.
+				return nil, refuse("expr", "%s is a tag, and the nautilus text would read the literal: it stays as Logix wrote it", x.Text)
+			}
+		}
+		if !strings.HasPrefix(x.Text, "-") {
+			return x, nil
+		}
+		text, err := rt.constOperand(x.Text, rt.exprTypes...)
+		if err != nil {
+			return nil, err
+		}
+		return &ld.Lit{Text: text}, nil
 	case *ld.Ref:
 		ref, err := rt.ref(x.Text, "")
 		if err != nil {
@@ -531,20 +641,24 @@ func (rt *routine) iecExpr(e ld.Expr) (ld.Expr, *refusal) {
 		}
 		return &ld.Unary{Op: x.Op, X: in}, nil
 	case *ld.Binary:
-		l, err := rt.iecExpr(x.L)
+		l, err := rt.iecOperand(x.Op, x.L)
 		if err != nil {
 			return nil, err
 		}
-		r, err := rt.iecExpr(x.R)
+		r, err := rt.iecOperand(x.Op, x.R)
 		if err != nil {
 			return nil, err
 		}
 		return &ld.Binary{Op: x.Op, L: l, R: r}, nil
 	case *ld.Call:
 		name := strings.ToUpper(x.Name)
+		op := ""
+		if name == "XPY" {
+			op = "**"
+		}
 		var args []ld.Expr
 		for _, a := range x.Args {
-			v, err := rt.iecExpr(a)
+			v, err := rt.iecOperand(op, a)
 			if err != nil {
 				return nil, err
 			}
@@ -560,6 +674,15 @@ func (rt *routine) iecExpr(e ld.Expr) (ld.Expr, *refusal) {
 		return &ld.Call{Name: to, Args: args}, nil
 	}
 	return nil, refuse("expr", "unreadable expression")
+}
+
+// iecOperand is iecExpr for an operand of op.
+func (rt *routine) iecOperand(op string, e ld.Expr) (ld.Expr, *refusal) {
+	if _, lit := e.(*ld.Lit); lit && op == "**" {
+		defer func(types []string) { rt.exprTypes = types }(rt.exprTypes)
+		rt.exprTypes = powerTypes
+	}
+	return rt.iecExpr(e)
 }
 
 // cmpInstr lowers CMP(expr): the top-level comparison becomes the
@@ -599,10 +722,10 @@ func (rt *routine) cmpInstr(in *l5x.Instr) (string, *refusal) {
 	exprOps := exprOperands(e)
 	for _, o := range exprOps {
 		if rt.realOperandIs(o) && !rt.inexactRealLiteral(exprOps) {
-			rt.realExpr = true
+			rt.realExpr, rt.exprTypes = true, []string{o}
 		}
 	}
-	defer func() { rt.realExpr = false }()
+	defer func() { rt.realExpr, rt.exprTypes = false, nil }()
 	l, bad := rt.iecExpr(b.L)
 	if bad != nil {
 		return "", bad
@@ -651,7 +774,7 @@ func litValue(s string) (float64, bool) {
 	return v, true
 }
 
-// cmpLit is a numeric literal as a compare operand: a negative one is a
+// cmpLit is a numeric literal as a ladder operand: a negative one is a
 // typed literal (DINT#-1), since a bare minus is no LD operator. A literal
 // with a point or exponent is a REAL whatever the other operand is; an
 // integer takes the other operand's integer type when it fits it, else
@@ -698,7 +821,7 @@ func (rt *routine) limitInstr(in *l5x.Instr) ([]string, *refusal) {
 		return nil, refuse("LIMIT", "%d operands", len(in.Args))
 	}
 	lo, test, hi := in.Args[0], in.Args[1], in.Args[2]
-	t, err := rt.exprOperand(test)
+	t, err := rt.constOperand(test, lo, hi)
 	if err != nil {
 		return nil, err
 	}

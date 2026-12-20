@@ -98,7 +98,10 @@ Flags:
               kept (about 40 s an upload; the first GET answers 503 with
               Retry-After while it runs). POST /api/logix/l5x/refresh
               uploads again, as does every online edit or download from
-              the editor. Reads only; needs no --project.
+              the editor. With an auth: block, starting an upload needs
+              the edit permission; a GET by a caller who may only read
+              gets the copy kept, or 409 while no upload has been
+              started. Reads only; needs no --project.
   --agent     logixd base URL (default $NAUTILUS_LOGIXD_URL, then
               target.logix.agent, then http://127.0.0.1:8188)
   --token-file A file holding the logixd bearer token (default
@@ -267,8 +270,8 @@ func runLogixServe(args []string) int {
 	return 0
 }
 
-// l5xMeta reads tag descriptions from an export, named the way the facade
-// names tags: controller scope bare, program scope "<Program>_<Tag>".
+// l5xMeta reads tag descriptions from an export, named as an import names
+// tags ("<Program>_<Tag>"); the facade finds the tag each one means.
 func l5xMeta(path string) (map[string]runtime.TagMeta, error) {
 	f, err := l5x.ParseFile(path)
 	if err != nil {
@@ -343,8 +346,8 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 	dopts, signalAt := sessionOptions(client, p, logf), signalHost(p)
 	dopts.PresetBase = presetBaseOf(dir)
 	// hold records what a verified transfer left on the controller.
-	hold := func(rep *deploy.Report, err error) {
-		line, warning := holdPresets(dir, rep, err)
+	hold := func(g *presetGuard, rep *deploy.Report, err error) {
+		line, warning := g.settle(rep, err)
 		if warning != "" {
 			logf("warning: %s", warning)
 		}
@@ -439,6 +442,7 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 			if err != nil {
 				return &deploy.Report{}, err
 			}
+			guard := &presetGuard{dir: dir}
 			rep, err := func() (*deploy.Report, error) {
 				if followManifest(&dopts, &signalAt, fresh) && sess != nil {
 					logf("nautilus.yaml changed: opening the online session again with it")
@@ -455,10 +459,10 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 					}
 					sess = s
 				}
-				return sess.EditBefore(ctx, src, editHook(rec))
+				return sess.EditBefore(ctx, src, guard.before(editHook(rec)))
 			}()
 			rec.editOutcome(rep, err)
-			hold(rep, err)
+			hold(guard, rep, err)
 			return rep, err
 		},
 		Download: func(ctx context.Context, src string, do facade.DownloadOptions, progress func(string)) (*deploy.Report, error) {
@@ -515,9 +519,11 @@ func logixProgramPlane(dir string, p *logixProject, client *logixd.Client) (plan
 					return rec.Intent()
 				}
 			}
+			guard := &presetGuard{dir: dir}
+			o.BeforeDownload = guard.before(o.BeforeDownload)
 			rep, err := deploy.Run(rec.withRef(ctx), src, o)
 			rec.deployOutcome(rep, err)
-			hold(rep, err)
+			hold(guard, rep, err)
 			code = exitOf(err)
 			if err != nil {
 				return rep, err

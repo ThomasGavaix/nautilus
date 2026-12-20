@@ -51,8 +51,9 @@ func TestLogixDownloadSendsTheAuditEntryToLogixd(t *testing.T) {
 	f.controllerL5X, f.projectL5X = skid, skid
 	dir := skidProject(t, "allowed")
 	got := map[string]stamp{}
+	args := withACDPlan(t, "--agent", url, "--project", dir, "--yes", "--confirm", "Skid", writeTemp(t, "Skid.ACD", "x"))
 	stampsOf(f, got, nil)
-	if code := runLogixDownload([]string{"--agent", url, "--project", dir, "--yes", "--confirm", "Skid", writeTemp(t, "Skid.ACD", "x")}); code != 0 {
+	if code := runLogixDownload(args); code != 0 {
 		t.Fatalf("exit %d", code)
 	}
 	es := journalOf(t, filepath.Join(dir, "journal"))
@@ -73,9 +74,10 @@ func TestLogixDeployDownloadSendsTheAuditEntryOnBothCalls(t *testing.T) {
 	dir := flagProject(t, agent, "allowed")
 	journal := filepath.Join(dir, "journal")
 	got := map[string]stamp{}
+	args := withPlan(t, dir, "--download", "--yes", "--program-mode", "--confirm", "Line", "--token", auditToken)
 	takesTheDownload(f, nil)
 	stampsOf(f, got, f.hook)
-	if out, errOut, code := runFlagDeploy(t, dir, "--download", "--yes", "--program-mode", "--confirm", "Line", "--token", auditToken); code != 0 {
+	if out, errOut, code := runFlagDeploy(t, dir, args...); code != 0 {
 		t.Fatalf("exit %d\nstdout: %s\nstderr: %s", code, out, errOut)
 	}
 	intent, _ := wantIntentAndOutcome(t, journalOf(t, journal), "ok", outcomeVerified)

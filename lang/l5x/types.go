@@ -164,17 +164,23 @@ func Types(f *File, opts TypesOptions) (src string, unresolved []string, err err
 				hosts[strings.ToLower(m.Target)] = true
 			}
 		}
+		var bits map[string]string
+		if dt.User() {
+			bits, _ = BitHosts(dt)
+		}
 		for _, m := range dt.Members {
 			// Hidden members are the byte hosts Logix generates to carry
 			// a UDT's BOOLs. The authored type has no such member, and
 			// emitting one would both misname the type and double-count
-			// the bits that overlay it.
+			// the bits that overlay it. Each BOOL's pragma says which bit
+			// of which host it is (BitHosts).
 			if m.Hidden && hosts[strings.ToLower(m.Name)] {
 				continue
 			}
 			t, ref := memberType(m)
 			if t == nil {
 				missing[m.DataType] = true
+				b.lost = append(b.lost, memberText(m))
 				continue
 			}
 			if ref != "" {
@@ -184,9 +190,10 @@ func Types(f *File, opts TypesOptions) (src string, unresolved []string, err err
 			// comment, where the Logix writer reads it back (#373).
 			f := stgen.Field(ident(m.Name), t)
 			f.Comment = m.Description
-			f.Pragma = memberPragma(m)
+			f.Pragma = memberPragma(m, bits[strings.ToLower(m.Name)])
 			b.fields = append(b.fields, f)
 			b.refs = append(b.refs, ref)
+			b.texts = append(b.texts, memberText(m))
 		}
 	}
 	for _, r := range roots {
@@ -205,16 +212,21 @@ func Types(f *File, opts TypesOptions) (src string, unresolved []string, err err
 			}
 			kept := b.fields[:0]
 			keptRefs := b.refs[:0]
+			var lostNow []string
+			keptTexts := b.texts[:0]
 			for i, f := range b.fields {
 				if ref := b.refs[i]; ref != "" && (missing[ref] || dropped[ref]) {
 					missing[ref] = true
 					changed = true
+					lostNow = append(lostNow, b.textAt(i))
 					continue
 				}
 				kept = append(kept, f)
 				keptRefs = append(keptRefs, b.refs[i])
+				keptTexts = append(keptTexts, b.textAt(i))
 			}
-			b.fields, b.refs = kept, keptRefs
+			b.fields, b.refs, b.texts = kept, keptRefs, keptTexts
+			b.lost = append(b.lost, lostNow...)
 			if len(b.fields) == 0 {
 				dropped[name] = true
 				missing[name] = true
@@ -233,6 +245,9 @@ func Types(f *File, opts TypesOptions) (src string, unresolved []string, err err
 		}
 		sd := stgen.Struct(b.name, b.fields...)
 		sd.Comment = b.comment
+		if len(b.lost) > 0 {
+			sd.Pragma = "@logix not-carried: " + quoteLost(strings.Join(b.lost, ", "))
+		}
 		structs = append(structs, sd)
 	}
 	sort.Slice(structs, func(i, j int) bool { return structs[i].Name < structs[j].Name })
@@ -282,6 +297,10 @@ type builtType struct {
 	comment string // the type's description
 	fields  []stgen.FieldDef
 	refs    []string
+	// lost are the members left out, "Name : Type" as Logix has them: the
+	// ones whose type nautilus cannot declare, or that is made of one.
+	lost  []string
+	texts []string // each field's "Name : Type" as Logix has it, beside fields
 }
 
 // memberType maps a UDT member to its IEC type, resolving BIT to BOOL and
@@ -348,11 +367,56 @@ func ident(name string) string {
 	return st.EscapeKeyword(b.String())
 }
 
+// BitHosts says which bit of which host each BOOL member of a data type is,
+// by its folded name: "ZZZZZZZZZZPanel1.0". Studio stores a type's BOOLs as
+// BIT members that overlay SINTs it adds and hides, one ahead of each run of
+// up to eight, and the writer puts the same hosts back from this.
+//
+// It states the shape Studio makes and no other. why names what is of
+// another shape (a host that is no hidden Decimal SINT, bits that do not
+// follow their host in order); no member is stated then, and the writer
+// makes BOOLs of them all. Both are empty for a type with no such member.
+func BitHosts(dt *DataType) (bits map[string]string, why string) {
+	overlaid := map[string]bool{}
+	for _, m := range dt.Members {
+		if m.Target != "" {
+			overlaid[strings.ToLower(m.Target)] = true
+		}
+	}
+	if len(overlaid) == 0 {
+		return nil, ""
+	}
+	bits = map[string]string{}
+	host, next := "", 0
+	for _, m := range dt.Members {
+		isHost := overlaid[strings.ToLower(m.Name)]
+		isBit := m.Dimension == 0 && (strings.EqualFold(m.DataType, "BIT") || strings.EqualFold(m.DataType, "BOOL"))
+		switch {
+		case isHost && (!m.Hidden || !strings.EqualFold(m.DataType, "SINT") || m.Dimension != 0 || m.Radix != "Decimal" || m.ExternalAccess != "Read/Write" || m.Description != ""):
+			return nil, m.Name + " holds bits of it and is not the hidden SINT Studio adds"
+		case isHost:
+			host, next = m.Name, 0
+		case isBit && m.Target == "":
+			return nil, m.Name + " is a BOOL of no host, beside others that have one"
+		case m.Target != "" && !isBit:
+			return nil, m.Name + " lies over " + m.Target + " and is no BOOL"
+		case isBit && (!strings.EqualFold(m.Target, host) || m.BitNumber < next || m.BitNumber > 7):
+			return nil, fmt.Sprintf("%s is bit %d of %s, and does not follow it in the order of the bits", m.Name, m.BitNumber, m.Target)
+		case isBit:
+			bits[strings.ToLower(m.Name)] = fmt.Sprintf("%s.%d", host, m.BitNumber)
+			next = m.BitNumber + 1
+		default:
+			host = "" // a member between ends the run
+		}
+	}
+	return bits, ""
+}
+
 // memberPragma is the @logix pragma a UDT member needs to be written back as
-// it was: its ExternalAccess and Radix where they are not Logix's default.
-// "" for a member with neither. The text is logix/pragma's format (that
+// it was: its ExternalAccess and Radix where they are not Logix's default,
+// and the bit it is (BitHosts; "" for none). "" for a member with none. The text is logix/pragma's format (that
 // package is the Logix target's, which the language kernel may not import).
-func memberPragma(m Member) string {
+func memberPragma(m Member, bit string) string {
 	var parts []string
 	if m.ExternalAccess != "" && m.ExternalAccess != "Read/Write" {
 		v := m.ExternalAccess
@@ -371,8 +435,34 @@ func memberPragma(m Member) string {
 	if m.Hidden {
 		parts = append(parts, "hidden: true")
 	}
+	if bit != "" {
+		parts = append(parts, "bit: "+bit)
+	}
 	if len(parts) == 0 {
 		return ""
 	}
 	return "@logix " + strings.Join(parts, ", ")
+}
+
+// memberText is a member as Logix has it, "Name : Type", an array's size
+// in brackets.
+func memberText(m Member) string {
+	t := m.DataType
+	if m.Dimension > 0 {
+		t += fmt.Sprintf("[%d]", m.Dimension)
+	}
+	return m.Name + " : " + t
+}
+
+// quoteLost is the value of a not-carried key.
+func quoteLost(s string) string {
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+}
+
+// textAt is field i's text as Logix has it ("" for a predefined type's).
+func (b *builtType) textAt(i int) string {
+	if i < len(b.texts) {
+		return b.texts[i]
+	}
+	return ""
 }

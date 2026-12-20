@@ -2,6 +2,8 @@ package diff
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -314,6 +316,10 @@ func canon(n *xnode, skip map[string]bool) (full, bare, cosmetics string, off []
 				continue // judged on its own (ctrlIDKey)
 			}
 			s := fmt.Sprintf(" %s=%q", a[0], a[1])
+			if root && n.name == "Tag" && a[0] == "DataExchangeId" && n.attr("TagType") == "Alias" {
+				b.WriteString(s) // judged on its own (rawItems.id)
+				continue
+			}
 			if v, ok := studioOff[n.name+" "+a[0]]; ok && v == a[1] {
 				b.WriteString(s)
 				off = append(off, strings.TrimSpace(s))
@@ -485,12 +491,46 @@ type rawItems struct {
 	cos   map[string]string   // the same, the documentation text only
 	bare  map[string]string   // canon without what studioOff leaves out
 	off   map[string][]string // what that is
+	id    map[string]string   // an alias tag's DataExchangeId, left out of bare too
 	rest  map[string]string   // what else canon leaves out and a fingerprint needs: radixes, the names of an Add-On Instruction's routines and local tags
 	l5k   map[string]bool     // tags whose canonical form holds L5K data (not covered by atomic Decorated)
 	// refuse lists items the diff cannot judge, with the reason: an
 	// online-edit marker, or source-protected code. Items are
 	// {kind, name, reason}.
 	refuse []Item
+	// protected are the source-protected ones among them.
+	protected []ProtectedItem
+}
+
+// ProtectedItem is an item of an export that is source-protected
+// (EncodedData). Clear is a hash of what stands in the clear of it: the
+// header (an Add-On Instruction's revision and edit date), a block's
+// parameters, its texts. Another one is another item; the same one does not
+// say the code is the same. The encoded text is left out, since it says
+// nothing: in two projects' exports (v36), 230 of 230 blocks with the same
+// clear part had another one. Whether one project exported twice has the
+// same is not measured.
+type ProtectedItem struct{ Kind, Name, Clear string }
+
+// Protected are an export's source-protected items. A comparison speaks for
+// the upload's side of them only (a project nautilus writes has none).
+func Protected(doc []byte) ([]ProtectedItem, error) {
+	raw, err := rawOf(doc)
+	if err != nil {
+		return nil, err
+	}
+	return raw.protected, nil
+}
+
+// protect refuses n, source-protected code, as the item named.
+func (r *rawItems) protect(kind, name string, n *xnode) {
+	r.refuse = append(r.refuse, Item{Kind: kind, Name: name, Verdict: Refused,
+		Details: []string{"source-protected (EncodedData): its code cannot be read, so nothing is claimed about it"}})
+	open := *n
+	open.text = "" // the encoded text
+	full, _, cos, _ := canon(&open, nil)
+	sum := sha256.Sum256([]byte(full + "\x00" + cos))
+	r.protected = append(r.protected, ProtectedItem{Kind: kind, Name: name, Clear: hex.EncodeToString(sum[:16])})
 }
 
 // only keeps the items one part of a split render speaks for.
@@ -527,12 +567,12 @@ func (r *rawItems) only(part string) *rawItems {
 }
 
 func newRawItems() *rawItems {
-	return &rawItems{canon: map[string]string{}, cos: map[string]string{}, bare: map[string]string{}, off: map[string][]string{}, rest: map[string]string{}, l5k: map[string]bool{}}
+	return &rawItems{canon: map[string]string{}, cos: map[string]string{}, bare: map[string]string{}, off: map[string][]string{}, id: map[string]string{}, rest: map[string]string{}, l5k: map[string]bool{}}
 }
 
 // take copies what stands beside an item's canonical form.
 func (r *rawItems) take(from *rawItems, k string) {
-	r.cos[k], r.bare[k], r.off[k], r.rest[k] = from.cos[k], from.bare[k], from.off[k], from.rest[k]
+	r.cos[k], r.bare[k], r.off[k], r.id[k], r.rest[k] = from.cos[k], from.bare[k], from.off[k], from.id[k], from.rest[k]
 }
 
 // inProgramPart: programs, their routines and their tags (scoped
@@ -554,8 +594,8 @@ var reProjectSN = regexp.MustCompile(`(?i)(\sProjectSN=")[^"]*(")`)
 // ctrlIDKey holds, in rawItems.canon, the controller's DataExchangeId: not
 // part of the controller's canonical form, but judged on its own
 // (backstop), since Logix Designer gives a project one when it imports a
-// project that has none. Every other DataExchangeId (an alias tag's, a
-// module's) is compared as it is, value and all.
+// project that has none. An alias tag's is judged so too (rawItems.id); a
+// module's is compared as it is, value and all.
 const ctrlIDKey = "controller-id -"
 
 func rawOf(xmlSrc []byte) (*rawItems, error) {
@@ -578,6 +618,9 @@ func rawOf(xmlSrc []byte) (*rawItems, error) {
 		}
 		k := kind + " " + fold(name)
 		r.canon[k], r.bare[k], r.cos[k], r.off[k] = canon(n, sk)
+		if kind == "tag" && n.attr("TagType") == "Alias" {
+			r.id[k] = n.attr("DataExchangeId")
+		}
 		if kind == "tag" || kind == "udt" {
 			r.rest[k] = radixes(n)
 		}
@@ -616,8 +659,7 @@ func rawOf(xmlSrc []byte) (*rawItems, error) {
 				}
 			case "EncodedData":
 				handled[rt] = true
-				r.refuse = append(r.refuse, Item{Kind: "routine", Name: name, Verdict: Refused,
-					Details: []string{"source-protected (EncodedData): its code cannot be read, so nothing is claimed about it"}})
+				r.protect("routine", name, rt)
 			}
 		}
 	}
@@ -664,8 +706,7 @@ func rawOf(xmlSrc []byte) (*rawItems, error) {
 				routines(p.attr("Name"), p.child("Routines"))
 			case "EncodedData":
 				handled[p] = true
-				r.refuse = append(r.refuse, Item{Kind: "program", Name: p.attr("Name"), Verdict: Refused,
-					Details: []string{"source-protected (EncodedData): its code cannot be read, so nothing is claimed about it"}})
+				r.protect("program", p.attr("Name"), p)
 			}
 		}
 	}
@@ -680,8 +721,7 @@ func rawOf(xmlSrc []byte) (*rawItems, error) {
 			if kind == "" {
 				kind = "encoded"
 			}
-			r.refuse = append(r.refuse, Item{Kind: kind, Name: n.attr("Name"), Verdict: Refused,
-				Details: []string{"source-protected (EncodedData): its code cannot be read, so nothing is claimed about it"}})
+			r.protect(kind, n.attr("Name"), n)
 		}
 		for _, k := range n.kids {
 			walk(n, k)
@@ -821,15 +861,28 @@ func (c *cmp) backstop(up, pr *rawItems) {
 				"value only in L5K on one side: the Decorated data does not cover it, so nothing is claimed")
 			continue
 		}
+		// An alias's DataExchangeId is as the controller's: one the upload
+		// alone has is the one Logix gave it, any other difference is one.
+		uid, pid := up.id[key], pr.id[key]
+		if pid != "" && uid != pid {
+			c.items[i].Verdict = Changed
+			c.items[i].Details = append(c.items[i].Details, fmt.Sprintf("DataExchangeId: upload %q, project %q", uid, pid))
+			continue
+		}
 		if ub, pb := up.bare[key], pr.bare[key]; u != p && ub == pb {
 			if it.Verdict == Same {
 				c.items[i].Verdict, c.items[i].OnlyOff = EquivalentText, true
+			}
+			if uid != pid {
+				c.items[i].Details = append(c.items[i].Details, "DataExchangeId only in the upload: Logix gives an alias one when it imports it without. A write or download of the whole project gives the alias another one; importing again (naut logix import) records the one it has")
 			}
 			side, what := "upload", strings.Join(up.off[key], ", ")
 			if len(up.off[key]) < len(pr.off[key]) {
 				side, what = "project", strings.Join(pr.off[key], ", ")
 			}
-			c.items[i].Details = append(c.items[i].Details, fmt.Sprintf("only in the %s: %s, which Logix Designer writes into its exports and which is off without it too", side, what))
+			if len(up.off[key]) != len(pr.off[key]) {
+				c.items[i].Details = append(c.items[i].Details, fmt.Sprintf("only in the %s: %s, which Logix Designer writes into its exports and which is off without it too", side, what))
+			}
 			u = p
 		} else {
 			u, p = ub, pb

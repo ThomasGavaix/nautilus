@@ -62,6 +62,13 @@ func keptONS(t *testing.T, doc string) string {
 	return ""
 }
 
+// encRoutine and encProgram are the export's source-protected routine of
+// Main and program, as an export is assumed to have them.
+const (
+	encRoutine = `<EncodedData EncodedType="Routine" Name="Hid" Type="RLL" EncryptionConfig="1">AAAA</EncodedData>`
+	encProgram = `<EncodedData EncodedType="Program" Name="Prot" EncryptionConfig="1">AAAA</EncodedData>`
+)
+
 func rllOther(rung string) string { return strings.Replace(otherRLL, "%s", rung, 1) }
 
 // An ONS whose storage bit anything else names keeps its Logix text, and
@@ -99,6 +106,10 @@ func TestONSSharedStorageKeepsItsText(t *testing.T) {
 		{"its own index", onsDoc{ons: "XIC(a)ONS(words[i].3)OTE(x);"}, "variable index"},
 		{"an expression", onsDoc{ons: "XIC(a)ONS(flags.3)OTE(x);", rungs: []string{"CPT(n,flags+1);"}}, "CPT on rung 1"},
 		{"a message", onsDoc{ons: "XIC(a)ONS(flags.3)OTE(x);", ctrl: message}, "the message Msg"},
+		// nothing but Logix reads a source-protected routine: it may name it
+		{"a source-protected routine of the program", onsDoc{ons: ons, routines: encRoutine}, "source-protected routine Main/Hid, which may name it"},
+		{"a source-protected routine of the program, its own tag", onsDoc{ons: ons, own: boolTag("st"), routines: encRoutine}, "source-protected routine Main/Hid, which may name it"},
+		{"a source-protected program, a controller tag", onsDoc{ons: ons, programs: encProgram}, "source-protected program Prot, which may name it"},
 		{"an alias of an output point", onsDoc{ons: "XIC(a)ONS(lampOut)OTE(x);", ctrl: aliasTag("lampOut", "Local:1:O.Data.0")}, "an I/O point"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -125,6 +136,11 @@ func TestONSOwnStorageStillFolds(t *testing.T) {
 		{"a longer name", onsDoc{ons: "XIC(a)ONS(st)OTE(x);", ctrl: boolTag("st2"), rungs: []string{"XIC(st2)OTE(y);"}}},
 		{"another program's own tag", onsDoc{ons: "XIC(a)ONS(st)OTE(x);", programs: program(boolTag("st"), "XIC(st)OTE(y);")}},
 		{"a program tag, another program's controller tag", onsDoc{ons: "XIC(a)ONS(st)OTE(x);", own: boolTag("st"), programs: program("", "XIC(st)OTE(y);")}},
+		// a protected routine names what its own program and the controller
+		// have: not another program's tag, and not a program tag a protected
+		// program has no way to name
+		{"a program tag, another program's protected routine", onsDoc{ons: "XIC(a)ONS(st)OTE(x);", own: boolTag("st"), programs: strings.Replace(program("", "XIC(b)OTE(y);"), "</Routines>", encRoutine+"</Routines>", 1)}},
+		{"a program tag, a protected program", onsDoc{ons: "XIC(a)ONS(st)OTE(x);", own: boolTag("st"), programs: encProgram}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if why := keptONS(t, c.doc.String()); why != "" {
@@ -346,11 +362,19 @@ func TestONSSharedStorageAndMessages(t *testing.T) {
 }
 
 // Whatever the reason a block rung is not carried, the MOVE of its preset
-// is given back as its own rung, not lost.
+// is given back as its own rung, not lost: on a plain timer it was never
+// folded, and is the rung that sets t1_PRE; on an element at a computed
+// index, folded into the call, it comes back as a comment ahead of it.
 func TestPresetMoveAheadOfASkippedBlockRung(t *testing.T) {
 	doc := string(miniL5X([]string{"a:BOOL", "y:BOOL", "t1:TIMER"}, "MOVE(500,t1.PRE);", "XIC(a)TON(t1,?,?)FOO(y);"))
 	src := importAll(t, doc)
-	if !strings.Contains(src, "MOVE(500,t1.PRE);") || !strings.Contains(src, "0 of 2 rungs carried") {
+	if !strings.Contains(src, "    { t1_PRE := 500 }") || !strings.Contains(src, "1 of 2 rungs carried") {
 		t.Errorf("the MOVE rung is lost or the count is off:\n%s", src)
+	}
+	doc = string(miniL5X([]string{"a:BOOL", "y:BOOL", "i:DINT", "ts:TIMER[4]"}, "MOVE(500,ts[i].PRE);", "XIC(a)TON(ts[i],?,?)FOO(y);"))
+	src = importAll(t, doc)
+	move, call := strings.Index(src, "// not imported (preset-move: the block rung it was folded into, rung 1, is kept as Logix text or skipped"), strings.Index(src, "// not imported (FOO:")
+	if move < 0 || call < move || !strings.Contains(src, "0 of 2 rungs carried") {
+		t.Errorf("the MOVE rung is lost, out of place, or the count is off:\n%s", src)
 	}
 }

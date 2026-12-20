@@ -120,7 +120,8 @@ claims:
       becomes `CMP`), and `{ y := expr }` becomes `MOVE`, `ADD`, `SUB`,
       `MUL` or `DIV` for one operation on plain operands, `ABS` for
       `ABS(x)`, and `CPT` for anything else (`MOD`, unary `-`, `SQRT` as
-      `SQR`, `**` or `EXPT`, nested expressions).
+      `SQR`, `**` or `EXPT`, nested expressions). An imported box that was
+      another instruction than its shape names says so (LGA-092).
     source: "#what-the-target-accepts"
     tests:
       - go ./logix/writer TestAssignmentsAndExpressionCompares
@@ -460,8 +461,10 @@ claims:
   - id: LGA-024
     claim: >-
       Alias tags and rack points the logic names directly become tags with
-      `alias:`, and a `RES` on a timer run by `TON` imports as `dialect:
-      logix` `TONR`. A rung that names an alias tag comes in like any other:
+      `alias:`, and a `RES` with a condition, right ahead of the carried
+      rung of the one `TON` that runs its timer (or of the rung that rung
+      continues), imports as `dialect: logix` `TONR`. A rung that names an
+      alias tag comes in like any other:
       the tag takes its target's type, whether the target is a tag, a member
       of a UDT or Add-On Instruction instance, an array element, a bit or a
       rack point's bit. An alias the export cannot type, such as one of a
@@ -596,7 +599,7 @@ claims:
       `naut logix deploy --download` refuses without `--yes`, and the
       controller must already be in Program mode or `--program-mode`
       passed. With `--yes` it also needs target.logix.downloads: allowed
-      (LGA-061).
+      and the token of a printed plan (LGA-061).
     source: "#the-loop"
     tests:
       - go ./cmd/naut TestLogixDeployRefusals
@@ -1308,7 +1311,10 @@ claims:
       refused: the plan is printed and the download refused, nothing sent,
       exit status 4. Allowed, it still needs --confirm with the
       controller's name, whatever the mode, and every check of the
-      download still applies; a --comm-path that is not the target's is
+      download still applies; both also need the token of a plan an
+      earlier run printed (--plan), and without one print the plan and
+      the command that confirms it, send nothing and exit 1; a
+      --comm-path that is not the target's is
       refused, and so is a logixd that is not target.logix.agent when the
       manifest sets one. A loud DOWNLOAD CONFIRMED BY FLAGS line naming
       the controller, its path and the logixd goes out after the build
@@ -1328,6 +1334,8 @@ claims:
     source: "#downloads-confirmed-by-flags"
     tests:
       - go ./logix/deploy TestDownloadConfirmedByFlags
+      - go ./logix/deploy TestAPlannedTokenConfirmsItsDownload
+      - go ./cmd/naut TestLogixDownloadConfirmingCommandRunsAsPrinted
       - go ./logix/deploy TestFBDDownloadConfirmedByFlags
       - go ./logix/deploy TestDownloadNeedsTheControllersNameTyped
       - go ./cmd/naut TestLogixServeEditorWritesNeedDownloadsAllowed
@@ -1784,7 +1792,7 @@ claims:
       A kept definition that cannot go back as the controller had it refuses
       the write by name: its source was edited or deleted, a program uses it
       now and its source comes out different (in more than a default value
-      only the packed L5K form holds) or under another name, or it is built
+      only the packed L5K form holds), or it is built
       on a definition that changed shape or is no longer sent. Taking its
       line out of `sources:` settles it.
     source: "#definitions-no-program-uses"
@@ -1792,7 +1800,7 @@ claims:
       - go ./cmd/naut TestLogixUnusedDefinitionEdited
       - go ./cmd/naut TestLogixUnusedDefinitionThatBecomesUsed
       - go ./cmd/naut TestLogixUnusedDefinitionUsedButNotFaithful
-      - go ./cmd/naut TestLogixUsedDefinitionThatIsWrittenUnderAnotherName
+      - go ./cmd/naut TestLogixUsedDefinitionWithAKeywordName
       - go ./cmd/naut TestLogixUnusedDefinitionBuiltOnAnEditedOne
       - go ./cmd/naut TestLogixUnusedDefinitionBuiltOnAnEditedOneTwoLevelsDown
       - go ./cmd/naut TestLogixUnusedDefinitionWithoutWhatItIsBuiltOn
@@ -1996,10 +2004,10 @@ claims:
       back, downloaded and verified, and the base changes only for what was
       sent. Everything else stays as the upload has it, the values too. It
       refuses by name, nothing sent: what the plan refuses, a known
-      difference, a new tag no sent routine names, a routine that names an
-      alias, a definition a whole write refuses, no plan token, pending
-      edits, forces, a
-      safety controller, counters unreadable or moved, another controller,
+      difference, a new tag no sent routine names, an alias whose import is
+      not measured or would lose its comments, a new alias of nothing, an
+      alias moved to another target, a definition a whole write refuses, no
+      plan token, pending edits, forces, a safety controller, counters unreadable or moved, another controller,
       an empty controller, --reset-values, --routine, a refused build or
       read-back, an upload older than 15 minutes, and a plan other than
       the one confirmed.
@@ -2012,7 +2020,12 @@ claims:
       - go ./cmd/naut TestLogixDownloadProjectAPresetAlone
       - go ./cmd/naut TestLogixDownloadProjectAnotherControllerBeforeTheDownload
       - go ./cmd/naut TestLogixDownloadProjectKeptDefinitions
-      - go ./cmd/naut TestLogixDownloadProjectAliasRefused
+      - go ./cmd/naut TestLogixDownloadProjectKeptDefinitionBuiltOnAReshapedOne
+      - go ./cmd/naut TestLogixDownloadProjectAlias
+      - go ./logix/deploy TestDownloadCarriesAliases
+      - go ./logix/deploy TestDownloadRefusesAliases
+      - go ./logix/deploy TestDownloadKeepsTheControllersAlias
+      - go ./logix/deploy TestPlanOntoRefusesATagThatHidesTheControllers
       - go ./cmd/naut TestLogixDownloadProjectReadBackRefusesByName
       - go ./cmd/naut TestLogixDownloadProjectInDoubtLeavesTheBase
       - go ./cmd/naut TestLogixDownloadProjectUnreadableBase
@@ -2053,3 +2066,212 @@ claims:
       In CI against a stand-in for logixd and the controller; the Echo run
       (a TON tuned on the controller, another rung edited online) is in
       the PR.
+
+  - id: LGA-089
+    claim: >-
+      An input a ladder or ST call of a user FUNCTION_BLOCK leaves out keeps
+      its value on the controller: the call passes the instance's own
+      parameter, in a program and in a block's ladder body. Imported, such a
+      ladder call leaves the input out again (a BOOL the rung's power would
+      land on stays bound to itself) and the instance carries the value it
+      holds.
+    source: "#what-the-target-accepts"
+    tests:
+      - go ./logix/writer TestUnboundInputKeepsItsValue
+      - go ./logix/writer TestUnboundInputInABlockBody
+      - go ./logix/writer TestAOICallBindsOnlyTheRequiredParameters
+      - go ./logix/importer TestUnboundInputComesBackUnbound
+      - go ./logix/importer TestUnboundInputInABlockBodyComesBackUnbound
+      - go ./logix/importer TestOwnParameterBoundWritesTheSameRung
+      - go ./logix/importer TestOwnParameterOperandRoundTrips
+    note: >-
+      That the v38 controller keeps the values (BOOL, DINT, REAL and TIME
+      inputs, over millions of scans) was observed on an Echo (#1977), not
+      in CI.
+
+  - id: LGA-090
+    claim: >-
+      A one-program download puts the project's value in place of a literal
+      an old rung stored in an Add-On Instruction input the source now leaves
+      out, when every running ladder call of the instance passes that
+      literal, one of them is certain to be scanned on every scan, the
+      controller holds it and the parameter's type is unchanged. The plan lists each, its token covers it and the verify
+      reads it back; any other such input keeps the controller's value and is
+      named with why. An online edit, and a download of a recorded project,
+      write none and name each.
+    source: "#what-a-download-does-with-tag-values"
+    tests:
+      - go ./logix/deploy TestDownloadReplacesAnOldRungsLiteral
+      - go ./logix/deploy TestDownloadKeepsAnInputItIsNotSureOf
+      - go ./logix/deploy TestDownloadTakesALiteralOnlyFromACallScannedEveryScan
+      - go ./logix/deploy TestAHeldInputIsNamedAsServeNamesIt
+      - go ./logix/deploy TestAnEditThatMayHaveGoneNamesTheInputs
+      - go ./logix/deploy TestDownloadLeavesOtherInputsAlone
+      - go ./logix/deploy TestARetypedInputIsNotTaken
+      - go ./logix/deploy TestDownloadSetsTheInputAndReadsItBack
+      - go ./logix/deploy TestPlanTokenCoversAnInputTheDownloadSets
+      - go ./logix/deploy TestOnlineEditNamesAnInputItLeaves
+      - go ./logix/deploy TestSessionNamesAnInputOnce
+      - go ./logix/deploy TestRecordedProjectWritesNameAnInputTheyLeave
+    note: >-
+      In CI against a stand-in for logixd and the controller; the Echo run is
+      in the PR.
+
+  - id: LGA-091
+    claim: >-
+      A ladder call of a block passes an operand for each Required input and
+      output and every InOut, in the block's declaration order, and none for
+      the rest. The writer refuses by name a call that binds an input with no
+      operand, the rung's power landing on one, and a Required output left
+      unnamed or named twice. An imported call binds each operand to the parameter Logix
+      passes it to and writes back as the same rung; one behind a condition
+      nautilus could not hold off stays Logix text.
+    source: "#what-a-call-of-a-block-passes"
+    tests:
+      - go ./logix/writer TestLadderOperandsFollowTheWrittenDefinition
+      - go ./logix/writer TestLadderCallNamesWhatItHasNoOperandFor
+      - go ./logix/writer TestLadderInputSetAheadOfTheCall
+      - go ./logix/writer TestLadderCallMisreadByAnEarlierImport
+      - go ./logix/importer TestAOICallBindsTheParametersLogixPasses
+      - go ./logix/importer TestAOICallBehindAConditionNautilusCannotHold
+      - go ./logix/importer TestAOICallWithAnUnpassedEN
+      - go ./logix/importer TestAOIInputSetAheadRoundTrips
+      - go ./logix/deploy TestDownloadKeepsAnInputItIsNotSureOf
+      - go ./logix/deploy TestDownloadReadsALiteralAtItsOwnPlace
+    note: >-
+      The order was measured with v38 SDK builds (every other order and count
+      tried is refused) and read back on an Echo, not in CI.
+
+  - id: LGA-092
+    claim: >-
+      A lone CPT, a CLR, a NEG and a MOD of an import go back to the
+      controller as the instruction they were, named on the assignment
+      (`(* @logix CPT *)`), for as long as that box states the value. An
+      assignment without the name is written by its shape, as before. SQR and
+      XPY go back as a CPT.
+    source: "#the-instruction-a-box-was"
+    tests:
+      - go ./logix/importer TestDataBoxesGoBackAsTheInstructionTheyWere
+      - go ./logix/importer TestPresetBoxesGoBackAsTheInstructionTheyWere
+      - go ./logix/importer TestPresetBoxesOfATimerNothingRuns
+      - go ./logix/importer TestDataBoxMarkOnlyWhereTheShapeNamesAnother
+      - go ./logix/importer TestDataBoxesWithoutMarksAreWrittenByShape
+      - go ./logix/importer TestDataBoxMarkAfterAnEdit
+
+  - id: LGA-093
+    claim: >-
+      A type's BOOLs go back as the bits of the hidden SINTs Studio keeps them
+      in (`@logix bit`), the type's members as the upload has them, attribute
+      for attribute, and a tag's values on the same bits. Once an edit has
+      made another shape of them they are plain BOOLs. An import names a type
+      whose bits it cannot state (a host that is no hidden Decimal SINT, bits
+      out of order).
+    source: "#attributes-on-members-parameters-and-blocks-logix"
+    tests:
+      - go ./cmd/naut TestLogixTypeGoesBackWithItsBitHosts
+      - go ./cmd/naut TestLogixDownloadValuesOfATypeWithBitHosts
+      - go ./cmd/naut TestLogixKeptDataOfATypeWithBitHosts
+      - go ./cmd/naut TestLogixTypeWithBitHostsEdited
+      - go ./cmd/naut TestLogixTypeImportedWithoutBits
+      - go ./cmd/naut TestLogixImportNamesBitsItCannotState
+      - go ./cmd/naut TestLogixUnusedDefinitionUsedAndFaithful
+      - go ./logix/pragma TestScanBit
+    note: >-
+      Offline. The same definition went to an Echo as the upload's own bytes
+      (LGA-085), not as the writer's text.
+
+  - id: LGA-094
+    claim: >-
+      An Add-On Instruction with a local tag of a source-protected type says so
+      after an import (`@logix not-carried`), and every write or download of
+      the whole project that would send the block without the tag is refused,
+      by flag and from the editor, naming the block, the tag and its type.
+      Routines of a recorded project still go, online, with --onto and by a
+      download, and the controller's block stays.
+    source: "#definitions-no-program-uses"
+    tests:
+      - go ./cmd/naut TestLogixBlockWithoutItsSealedLocalIsNotSent
+      - go ./cmd/naut TestLogixServeBlockWithoutItsSealedLocal
+      - go ./cmd/naut TestLogixSealedLocalStaysWhereRoutinesAreSent
+      - go ./cmd/naut TestLogixImportNamesTheSealedLocals
+      - go ./cmd/naut TestLogixNeverSentWholeIsSaidByTheDiffAlone
+      - go ./logix/writer TestBlockWithoutALocalOfTheControllers
+      - go ./logix/pragma TestScanNotCarried
+    note: >-
+      In CI against a stand-in for logixd and the controller.
+  - id: LGA-095
+    claim: >-
+      A controller tag, program tag, program, data type, member or Add-On
+      Instruction whose name is an IEC keyword (`Retain`), which the import
+      writes with an underscore after it, goes back under the controller's own
+      name in every write, online edit, diff and preset comparison, from
+      ladder, ST and FBD. The seven names Logix reads as an operator or a
+      literal, a type or block called like one of Logix's own, a word of
+      Logix's structured text that an ST routine names, and two tags that are
+      one on the controller are refused by name.
+    source: "#names-that-are-iec-keywords"
+    tests:
+      - go ./logix/writer TestKeywordNamesAreWrittenAsTheControllerHasThem
+      - go ./logix/writer TestNamesLogixDoesNotTake
+      - go ./logix/writer TestProgramTagOfALogixOperator
+      - go ./logix/writer TestTwoTagsOfOneControllerName
+      - go ./logix/deploy TestAPresetOfATagNamedLikeAKeywordIsCompared
+      - go ./logix/deploy TestANameLogixDoesNotTakeFailsTheBuildByName
+      - go ./cmd/naut TestLogixProgramTagNameIsJudgedAsTheControllerHasIt
+      - go ./cmd/naut TestLogixProgramNamedLikeAKeyword
+      - go ./cmd/naut TestLogixTwoTagsOfOneControllerName
+      - go ./cmd/naut TestLogixKeptTagDataOfKeywordNames
+    partial: true
+    note: >-
+      Offline. No controller has been given these names yet; a name Logix
+      refuses fails the project build with Logix's message, which the test
+      replays.
+  - id: LGA-096
+    claim: >-
+      A manifest tag no program names whose type or name Logix does not take
+      is left out of the write with one warning that names it
+      (`logix/tag-not-written`), which `check: disable:` silences.
+    source: "#rejected-at-check-time-by-name"
+    tests:
+      - go ./logix/writer TestAllTagsSkipsWhatLogixCannotCarry
+      - go ./cmd/naut TestLogixTagNotWritten
+  - id: LGA-097
+    claim: >-
+      `naut logix download` of an ACD goes in two runs. The first uploads
+      the controller, prints what the download loses, replaces and adds,
+      the pending online edits, the forced tags, the count of values that
+      differ alone and what it cannot check, and sends nothing. The second
+      needs that plan's token, good for 15 minutes and only for the same
+      file, options and controller (logic, modules, pending edits, forces,
+      identity, run state and, with target.logix.host, change counters;
+      never a tag's value). A safety controller or project, another
+      processor and another pinned serial are refused whatever the token;
+      pending edits without --discard-edits and a project of another name
+      without --replaces too. The controller's own project is kept as an
+      ACD before anything is sent, or nothing is.
+    source: "#restoring-a-whole-project"
+    tests:
+      - go ./logix/deploy TestACDPlanSaysWhatIsLost
+      - go ./logix/deploy TestACDPlanTokenGoesStale
+      - go ./logix/deploy TestACDPlanTokenHoldsPendingEdits
+      - go ./logix/deploy TestACDPlanRefusals
+      - go ./logix/deploy TestACDPlanOfAnEmptyController
+      - go ./logix/deploy TestACDPlanProtectedItems
+      - go ./logix/deploy TestACDPlanEmptyControllersProcessor
+      - go ./logix/deploy TestACDPlanRecheck
+      - go ./cmd/naut TestLogixDownloadPlansFirst
+      - go ./cmd/naut TestLogixDownloadKeepsTheControllersProjectFirst
+      - go ./cmd/naut TestLogixDownloadToAnEmptyController
+      - go ./cmd/naut TestLogixDownloadReplacesAnotherProject
+      - go ./cmd/naut TestLogixDownloadOptInCoversItsController
+      - go ./cmd/naut TestLogixDownloadChecksTheModeBeforeTheSend
+    partial: true
+    note: >-
+      In CI against a fake agent. On an Echo controller (v38, 2026-12-20) a
+      plan held while the controller ran and its download read back with
+      the same logic; a used token, and one from before an online edit,
+      were refused with nothing sent; an edit accepted but not assembled
+      was named, refused, and lost only with --discard-edits. An empty or
+      a safety controller was not tried. Forces neither: that an upload
+      shows a forced tag by a ForceData element is taken from the format,
+      not seen on a controller.

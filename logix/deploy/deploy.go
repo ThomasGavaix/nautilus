@@ -201,8 +201,8 @@ type Options struct {
 	// read) and is asked into Program mode.
 	Confirm string
 	// ByFlags is set by a caller whose download is confirmed by flags
-	// (`naut logix deploy --download --yes --confirm NAME`: a script, a
-	// pipeline or a shell history) rather than by a name a person types at
+	// (`naut logix deploy --download --yes --confirm NAME --plan TOKEN`: a
+	// script, a pipeline or a shell history) rather than by a name a person types at
 	// a prompt (the editor), and says what target.logix.downloads allows.
 	// ByFlagsRefused refuses the download once the plan is printed, nothing
 	// sent (FlagDownloadsRefusedError); ByFlagsAllowed lets it go with a
@@ -290,6 +290,13 @@ func (o Options) presetBase(logf func(string, ...any)) *Base {
 	return b
 }
 
+// stampPresets names the controller the held presets are of.
+func (r *Report) stampPresets(f *l5x.File) {
+	if f != nil && f.Controller != nil && f.Controller.Name != "" {
+		r.PresetController, r.PresetProcessor = f.Controller.Name, f.Controller.ProcessorType
+	}
+}
+
 // beforeEdit runs an online edit's BeforeEdit hook (nil: nothing to
 // run), turning its error into a RecordError.
 func beforeEdit(hook func(*Report) (string, error), rep *Report, logf func(string, ...any)) error {
@@ -298,7 +305,7 @@ func beforeEdit(hook func(*Report) (string, error), rep *Report, logf func(strin
 	}
 	note, err := hook(rep)
 	if err != nil {
-		return &RecordError{Err: err}
+		return hookRefused(err)
 	}
 	if note = strings.TrimPrefix(note, "; "); note != "" {
 		logf("%s", note)
@@ -315,6 +322,24 @@ func (e *RecordError) Error() string {
 }
 
 func (e *RecordError) Unwrap() error { return e.Err }
+
+// PresetRecordError is a hook's refusal because the project's preset record
+// (logix-base.json) could not be cleared before the transfer: nothing was
+// sent. It is not an audit entry's failure, and is not worded as one.
+type PresetRecordError struct{ Err error }
+
+func (e *PresetRecordError) Error() string { return e.Err.Error() + ": nothing sent" }
+func (e *PresetRecordError) Unwrap() error { return e.Err }
+
+// hookRefused is the error of a BeforeDownload or BeforeEdit hook that
+// refused: the preset guard's own, else an audit entry that was not written.
+func hookRefused(err error) error {
+	var pe *PresetRecordError
+	if errors.As(err, &pe) {
+		return err
+	}
+	return &RecordError{Err: err}
+}
 
 // Signal is one read of Options.ChangeSignal: the vendor and serial of
 // the controller that answered (a serial is unique within one vendor
@@ -466,6 +491,10 @@ type Report struct {
 	// holds at the project's value, and each tune an online edit kept at
 	// the base's value. nil when there is nothing to record.
 	HeldPresets map[string]string
+	// PresetController and PresetProcessor are the controller whose
+	// upload HeldPresets was read from: what the base is stamped with
+	// (Base.MadeFrom), so that another controller does not believe it.
+	PresetController, PresetProcessor string
 	// records says HeldPresets is set at the verify: the project's
 	// presets (presets), from the judgement before an online edit
 	// (judged: an online edit writes no tag data, so a tune made during
@@ -917,6 +946,9 @@ func Run(ctx context.Context, src string, o Options) (*Report, error) {
 	}
 	j := judgeCodeValues(code, before, base)
 	rep.CodeDiffs, rep.KeptPresets = j.diffs, j.kept
+	for _, n := range j.notes {
+		logf("%s", n)
+	}
 	rep.records, rep.presets = true, presetsOf(code)
 	if o.Mode == Online {
 		rep.judged = j.held
@@ -979,12 +1011,20 @@ func Run(ctx context.Context, src string, o Options) (*Report, error) {
 	// (outcome.go, #1404).
 	if o.Mode == Online {
 		im := routineImport{project: rel("before.ACD"), file: rungsRel, rungs: t.Language != "st", running: len(running.Rungs)}
-		return done(importOnline(ctx, o, rep, im, logf, func(wctx context.Context) error {
+		err := importOnline(ctx, o, rep, im, logf, func(wctx context.Context) error {
 			_, err := verifyAgainst(wctx, t.CommPath, rep, want, nil, upload, logf, done)
 			return err
-		}))
+		})
+		if doubt := (*OutcomeUnknownError)(nil); rep.Applied == Online || errors.As(err, &doubt) {
+			rep.Warnings = append(rep.Warnings, stayLines(heldInputs(before, gen), onlineWroteNoData)...)
+		}
+		return done(err)
 	}
-	return downloadBuilt(ctx, o, rep, rel, acdRel, beforeRaw != nil, want, t.keptMissing(), upload, logf, done, nil)
+	extra := func(after *l5x.File) []string { return plan.heldUnset(after) }
+	if missing := t.keptMissing(); missing != nil {
+		extra = func(after *l5x.File) []string { return append(missing(after), plan.heldUnset(after)...) }
+	}
+	return downloadBuilt(ctx, o, rep, rel, acdRel, beforeRaw != nil, want, extra, upload, logf, done, nil)
 }
 
 // uploader uploads the controller at commPath into a new project and
@@ -1031,6 +1071,7 @@ func verifyAgainst(ctx context.Context, commPath string, rep *Report, want *l5x.
 		if rep.HeldPresets == nil {
 			rep.HeldPresets = heldPresets(rep.presets, after)
 		}
+		rep.stampPresets(after)
 	}
 	logf("verified: the controller at %s runs what was sent", commPath)
 	return done(nil)
@@ -1091,7 +1132,7 @@ func downloadBuilt(ctx context.Context, o Options, rep *Report, rel func(string)
 	if o.BeforeDownload != nil {
 		n, err := o.BeforeDownload(rep)
 		if err != nil {
-			return done(&RecordError{Err: err})
+			return done(hookRefused(err))
 		}
 		note = n
 	}

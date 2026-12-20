@@ -312,13 +312,15 @@ END_VAR
 | `external-access` | UDT member, block parameter, block local | `Read/Write`, `Read Only`, `None` | member `Read/Write`; Input `Read/Write`; Output `Read Only`; local `None`; InOut none stated | who may read or write it from outside |
 | `constant` | program tag | `true`, `false` | `false` | a Constant tag; logic that writes it is refused (`logix/constant-write`). A controller tag takes `constant: true` in the tag file's `logix:` key |
 | `radix` | the same | by type, as for the tag file's `logix:` key | the type's usual (`Decimal`, `Float`) | how Studio displays the value; its data is written in that radix too |
-| `required` | block parameter | `true`, `false` | Input and InOut `true`, Output `false` | whether a call must wire it |
+| `required` | block parameter | `true`, `false` | Input and InOut `true`, Output `false` | whether a call must wire it: a Logix call has an operand for a Required input or output and every InOut, in declaration order, and none for the rest |
 | `visible` | block parameter | `true`, `false` | `true` | whether the instruction shows the pin |
 | `enable-out` | the block's `ENO : BOOL` VAR_OUTPUT | `true` | none | the output is the Add-On Instruction's EnableOut: power leaves a call on it (the logic may clear it), no parameter, call operand or member of an instance is written for it, a caller that names it (`b.ENO`) is refused in every language, and the import's preset (`( ENO )` or `ENO := TRUE;`, first in the body) is dropped. With no free BOOL input the call is bare in the rung, the condition ahead of it left in place. EnableIn false does not run the body (the rung's power is the block's EN, see functions.md); an EnableInFalse routine is not carried |
 | `hidden` | UDT member | `true`, `false` | `false` | whether Studio hides the member |
+| `bit` | UDT member (a `BOOL`) | `HOST.0` to `HOST.7` | none | the bit it is of a hidden Decimal SINT, which the writer puts back ahead of the host's first bit. All of a type's BOOLs state one, in the order Studio makes, or none counts |
 | `revision` | `FUNCTION_BLOCK` | `major.minor` | `1.0` | the Add-On Instruction's revision |
 | `vendor` | `FUNCTION_BLOCK` | text, `""` for an empty one | none: no Vendor attribute is written | its vendor |
 | `class` | `FUNCTION_BLOCK` | `Standard`, `Safety` | `Standard` | its class |
+| `not-carried` | `FUNCTION_BLOCK` | text, `"H : Sealed1, K : Sealed2[4]"` | none | the controller's local tags of a source-protected type, which the block is here without. A document of the whole project that holds the block is refused (`refuseUnsendable`); only the diff's renders say they are never sent (`Options.NeverSentWhole`) |
 
 Binding is strict. A pragma binds to the declaration on its own line when
 code comes before it, else to the line directly below. A blank line between
@@ -331,8 +333,8 @@ A lost or changed attribute, a radix included, is CHANGED in `naut logix diff`. 
 key or value is an error on every `naut check`, not only with `--target logix`.
 A key that does not fit the declaration (`required` on a UDT member) or a
 radix the type cannot show is a `logix/pragma` error from the writer.
-The importer's older markers (`@logix STRING n`, `COPRANGE`, `MSG.Flags`,
-`@logix-merged`) are a different thing and unchanged.
+The importer's other markers (`@logix STRING n`, `COPRANGE`, `MSG.Flags`,
+`CPT`/`CLR`/`NEG`/`MOD` on an assignment, `@logix-merged`) are a different thing and unchanged.
 
 The Add-On Instruction's `Execute*` flags stay false (an AOI that uses a scan
 hook is refused, #1861), and the `EnableIn`/`EnableOut` parameters are fixed.
@@ -592,7 +594,12 @@ the VM as its starting point.
 - `naut logix pull` — upload → normalize → workspace.
 - `naut logix diff` / `--check` — drift gate for CI, mirroring
   `naut pull --check`.
-- `naut logix download` — gated, confirmed, mode-checked.
+- `naut logix download` — gated, confirmed, mode-checked. In two runs since
+  v0.24: the first uploads the controller, prints what the ACD would replace
+  (logix/deploy/acddownload.go) and keeps the upload, the second needs that
+  plan's token. The token carries its own time (15 minutes): restoring the
+  project the controller already runs leaves nothing else to tell the second
+  restore from the first. logixd does not check it.
 
 ### Phase 3 — `lang/l5x`, the reader (pure Go, no Windows)
 

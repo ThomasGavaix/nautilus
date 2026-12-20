@@ -43,6 +43,7 @@ import (
 //     its serial cannot be read (MismatchError);
 //   - the typed confirmation is not the controller's name, or is missing
 //     for a controller in Run (ConfirmError);
+//   - it is confirmed by flags and names no plan (PlanFirstError);
 //   - the plan the person confirmed no longer describes the controller
 //     (PlanChangedError): its logic, I/O, tag set or identity changed, or
 //     the source or the options did.
@@ -106,6 +107,14 @@ type DownloadPlan struct {
 	// one side, saying why: nothing says the download leaves it as it is,
 	// so it is refused, --change-modules or not (fail closed).
 	Unread []string `json:"modulesUnread,omitempty"`
+	// Dropped are the data types and Add-On Instructions the controller has
+	// that the project does not send, which the download takes away with
+	// the project it replaces: "Add-On Instruction A, B", "data type C".
+	Dropped []string `json:"definitionsDropped,omitempty"`
+	// Repacked are the data types both sides have with the same members
+	// that the download writes over with another layout: "Panel". Diffs
+	// does not count them.
+	Repacked []string `json:"typesRepacked,omitempty"`
 	// Diffs are the logic differences, controller first; nil when they
 	// were not worked out (they come after the build).
 	Diffs []string `json:"diffs"`
@@ -227,6 +236,9 @@ func (p *DownloadPlan) Lines() []string {
 	if len(p.Removed) > 0 {
 		add("  REMOVED by the download (not in the project): %s", strings.Join(p.Removed, "; "))
 	}
+	if len(p.Dropped) > 0 {
+		add("  DROPPED from the controller by the download (the project does not send them): %s", strings.Join(p.Dropped, "; "))
+	}
 	for _, c := range p.Changed {
 		add("  CHANGED by the download, its configuration replaced with the project's (controller → project): %s", c)
 	}
@@ -265,15 +277,27 @@ func (p *DownloadPlan) Lines() []string {
 		add("  tag values: every tag starts at the project's value (nothing to keep)")
 	case p.Values != nil:
 		add("  tag values: %d kept from the controller", len(p.Values.Kept))
+		for _, r := range p.Values.ByName {
+			add("    %s", r)
+		}
 		for _, r := range p.Values.Reset {
 			add("    reset to the project's value: %s", r)
 		}
 		for _, r := range p.Values.Fresh {
 			add("    %s", r)
 		}
+		for _, r := range p.Values.Inputs {
+			add("    set to the project's value: %s", r)
+		}
+		for _, r := range p.Values.InputsKept {
+			add("    %s", r)
+		}
 	}
 	for _, l := range p.FromUpload {
 		add("    %s", l)
+	}
+	for _, t := range p.Repacked {
+		add("  data type %s: packed otherwise than on the controller, and the download writes the project's layout over it", t)
 	}
 	if p.Diffs != nil {
 		add("  logic: %d difference(s) from what the controller runs", len(p.Diffs))
@@ -488,6 +512,16 @@ func (e *ConfirmError) Error() string {
 	return fmt.Sprintf("the confirmation %q is not the controller's name %q: nothing sent", e.Got, e.Want)
 }
 
+// planFirst is why a download confirmed by flags without its plan's token
+// is refused. Two runs, always: what goes is a plan an earlier run printed.
+const planFirst = "plan first: `naut logix deploy --download` without --yes prints the plan and sends nothing, and the command it ends with confirms that plan by its token (--plan)"
+
+// PlanFirstError refuses a download confirmed by flags that names no plan
+// (Options.Plan): nobody read the one it would go on. Nothing was sent.
+type PlanFirstError struct{}
+
+func (e *PlanFirstError) Error() string { return "download refused, nothing sent: " + planFirst }
+
 // PlanChangedError refuses a download whose confirmed plan no longer
 // describes the controller.
 type PlanChangedError struct{ Confirmed, Now string }
@@ -682,6 +716,13 @@ func makePlan(in planInput) *DownloadPlan {
 		p.Controller, p.Processor = c.Name, c.ProcessorType
 		p.Revision = strings.Trim(c.MajorRev+"."+c.MinorRev, ".")
 	}
+	// An FBD or a recorded project's download is built on the controller's
+	// own project and sends no whole document (genRaw is nil): it keeps
+	// every definition it does not send.
+	if !in.empty && in.genRaw != nil {
+		p.Dropped = droppedDefinitions(in.before, in.gen)
+		p.Repacked = repackedTypes(in.before, in.gen)
+	}
 	have, want := ioModules(in.before), ioModules(in.gen)
 	var keys, same []string
 	for k := range have {
@@ -727,7 +768,8 @@ func makePlan(in planInput) *DownloadPlan {
 	return p
 }
 
-// planToken hashes what the plan rests on, never a tag's value.
+// planToken hashes what the plan rests on: no tag's value but those the
+// download replaces for a reason of its own (Inputs).
 func planToken(in planInput, p *DownloadPlan) string {
 	var mods []string
 	for _, m := range ioModules(in.before) {
@@ -753,6 +795,11 @@ func planToken(in planInput, p *DownloadPlan) string {
 		// the download ends with.
 		Running  string
 		RunAfter bool
+		// Inputs are the plan's lines on inputs an old rung's literal set
+		// (ValuePlan.Inputs): the download replaces those values, so one
+		// written since the plan makes it another plan. A value that stays
+		// is in no token, as any other.
+		Inputs []string `json:",omitempty"`
 		// Checked: a plan that said the counters are read again before
 		// the download never confirms one that cannot read them.
 		Checked bool
@@ -763,6 +810,9 @@ func planToken(in planInput, p *DownloadPlan) string {
 		ResetValues: in.o.ResetValues, RemoveModules: in.o.RemoveModules, ChangeModules: in.o.ChangeModules,
 		Running: runState(in.mode), RunAfter: in.o.RunAfter,
 		Checked: in.checked,
+	}
+	if in.values != nil && !in.o.ResetValues {
+		doc.Inputs = in.values.Inputs
 	}
 	raw, _ := json.Marshal(doc) // maps marshal in key order
 	sum := sha256.Sum256(raw)
@@ -843,13 +893,17 @@ func (e *ModeChangedError) Error() string {
 	if now == "" {
 		now = "a mode that could not be read"
 	}
+	if e.Plan == "" {
+		return fmt.Sprintf("the plan could not read the controller's mode, and it is in %s now: nothing sent; plan again and confirm what it says", now)
+	}
 	return fmt.Sprintf("the controller was in %s mode for the plan and is in %s now: nothing sent; plan again and confirm what it says", e.Plan, now)
 }
 
 // modeMoved refuses a download whose controller left its plan's state.
-// A plan made on an unread mode already asked for the name typed.
+// One made on an unread mode did not know that the download stops a running
+// controller: it holds only while that controller is stopped, or still unread.
 func modeMoved(plan, now string) error {
-	if runState(plan) == "unread" || runState(plan) == runState(now) {
+	if runState(plan) == runState(now) || runState(plan) == "unread" && !inRun(now) {
 		return nil
 	}
 	return &ModeChangedError{Plan: plan, Now: now}
@@ -891,8 +945,12 @@ func (p *DownloadPlan) check(o Options) error {
 	return nil
 }
 
+// CheckConfirmation is confirm for a caller that holds a build's plan: why
+// a download of it confirmed as o says would be refused, nil for none.
+func (p *DownloadPlan) CheckConfirmation(o Options) error { return p.confirm(o) }
+
 // confirm refuses a download whose typed confirmation or reviewed plan
-// does not match.
+// does not match, or, confirmed by flags, names no plan.
 func (p *DownloadPlan) confirm(o Options) error {
 	want := p.Confirmation()
 	switch o.ByFlags {
@@ -915,6 +973,9 @@ func (p *DownloadPlan) confirm(o Options) error {
 			mode = "an unread"
 		}
 		return &ConfirmError{Want: want, Mode: mode}
+	}
+	if o.Plan == "" && o.ByFlags == ByFlagsAllowed {
+		return &PlanFirstError{}
 	}
 	if o.Plan != "" && o.Plan != p.Token {
 		if p.checkedToken != "" && o.Plan == p.checkedToken {
@@ -1036,4 +1097,36 @@ func firstHop(parts []string) string {
 		return parts[1]
 	}
 	return "a bridge"
+}
+
+// droppedDefinitions are the user-defined types and Add-On Instructions the
+// controller has (before) that the project's download sends none of (gen), by
+// kind, in the controller's order: a type only another dropped definition
+// uses is dropped too, and so is a string type.
+func droppedDefinitions(before, gen *l5x.File) []string {
+	if before == nil || before.Controller == nil || gen == nil || gen.Controller == nil {
+		return nil
+	}
+	sent := map[string]bool{}
+	for _, d := range writer.DefinitionsOf(gen.Controller) {
+		sent[strings.ToLower(d.Name)] = true
+	}
+	var aois, types []string
+	for _, d := range writer.DefinitionsOf(before.Controller) {
+		switch {
+		case sent[strings.ToLower(d.Name)]:
+		case d.AOI:
+			aois = append(aois, d.Name)
+		default:
+			types = append(types, d.Name)
+		}
+	}
+	var out []string
+	if len(aois) > 0 {
+		out = append(out, "Add-On Instruction "+strings.Join(aois, ", "))
+	}
+	if len(types) > 0 {
+		out = append(out, "data type "+strings.Join(types, ", "))
+	}
+	return out
 }

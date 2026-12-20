@@ -15,7 +15,7 @@ import (
 	"github.com/joyautomation/nautilus/logix/writer"
 )
 
-var genName = regexp.MustCompile(`\b(rt|ft|en)_[A-Za-z0-9_]+`)
+var genName = regexp.MustCompile(`\ben_[A-Za-z0-9_]+`)
 
 func norm(s string) string { return genName.ReplaceAllString(s, "<gen>") }
 
@@ -72,7 +72,7 @@ func rungTexts(f *l5x.File, program, routine string) []string {
 }
 
 // identity imports doc, writes the imported program back and compares
-// the rung text with doc's, modulo generated names.
+// the rung text with doc's, modulo the name of an enable helper (en_…).
 func identity(t *testing.T, doc []byte, program, file string) *Project {
 	t.Helper()
 	orig, err := l5x.Parse(doc)
@@ -597,22 +597,20 @@ func TestRefusalsKeepTheProgramValid(t *testing.T) {
 		"XIC(a)JSR(Sub,0);",
 	)
 	p := mustImport(t, doc)
-	// COP, JSR and the compound one-shot driving a latch are kept as Logix
-	// text (the one-shot would need a pulse tag the controller does not
-	// have); RES names a counter, whose state only a carried rung carries,
-	// so it stays a comment.
+	// COP and JSR are kept as Logix text; RES names a counter, whose state
+	// only a carried rung carries, so it stays a comment.
 	if got := strings.Join(p.Reasons(), " "); got != "RES 1" {
 		t.Errorf("reasons %v, want RES 1", p.Reasons())
 	}
-	if got := strings.Join(p.KeptReasons(), " "); got != "COP 1 JSR 1 ONS 1" || p.Verbatim != 3 {
-		t.Errorf("kept reasons %v (%d kept), want COP 1 JSR 1 ONS 1", p.KeptReasons(), p.Verbatim)
+	if got := strings.Join(p.KeptReasons(), " "); got != "COP 1 JSR 1" || p.Verbatim != 2 {
+		t.Errorf("kept reasons %v (%d kept), want COP 1 JSR 1", p.KeptReasons(), p.Verbatim)
 	}
 	src := string(p.Files["Main.ld"])
 	if !strings.Contains(src, "NOT deployable") || !refusedAs(src, "COP: a copy from DINT to SINT reinterprets bytes; nautilus copies like for like") ||
 		!strings.Contains(src, "// not imported (RES: a reset away from its counter's rung (nautilus binds R := on the CTU); not kept as Logix text: c is a COUNTER instance): XIC(a)RES(c);") {
 		t.Errorf("source should carry the refusals:\n%s", src)
 	}
-	if !strings.Contains(src, "RUNG r1 (* @logix verbatim text: 'XIC(a)XIC(b)ONS(s)OTL(b);'") || strings.Contains(src, "os_r1") {
+	if !strings.Contains(src, "RUNG r1 (* @logix ONS s_trig=s *)\n    a b s_trig:R_TRIG() ( S b )") || strings.Contains(src, "os_r1") {
 		t.Errorf("compound one-shot:\n%s", src)
 	}
 	// Bits of integers keep their spelling.
@@ -638,7 +636,9 @@ func TestRefusalsKeepTheProgramValid(t *testing.T) {
 
 // Logix's 2-D habits — an output leg inside a branch, a timer inside a
 // leg, a one-shot inside a leg, parallel timers — come across as the
-// rungs they are, one per output leg, sharing the condition.
+// rungs they are, one per output leg, sharing the condition. An OSR with
+// an output after it the writer gives back split past the one-shot: the
+// import's self-check keeps that rung as its Logix text.
 func TestBranchOutputsAndHoistedBlocks(t *testing.T) {
 	tags := []string{"a:BOOL", "b:BOOL", "c:BOOL", "x:BOOL", "y:BOOL", "z:BOOL", "s:BOOL", "s2:BOOL", "n:DINT", "m:DINT", "t1:TIMER=1000", "t2:TIMER=2000"}
 	doc := miniL5X(tags,
@@ -655,7 +655,7 @@ func TestBranchOutputsAndHoistedBlocks(t *testing.T) {
 	for _, nt := range p.Notes {
 		// the one-shot inside a leg behind c keeps its Logix text: its
 		// pulse would need a tag the controller does not have
-		if nt.Rung >= 0 && nt.Rung != 3 {
+		if nt.Rung >= 0 && nt.Rung != 3 && (nt.Rung != 4 || nt.Reason != "self-check") {
 			t.Errorf("note: %s", nt)
 		}
 	}
@@ -667,8 +667,7 @@ func TestBranchOutputsAndHoistedBlocks(t *testing.T) {
 		"c t1:TON(PT := T#1S)",
 		"c t2:TON(PT := T#2S)",
 		"RUNG r3 (* @logix verbatim text: 'XIC(c)[XIC(a)ONS(s) ,XIC(b) ]OTE(z);'",
-		"c ( P x ) ( s2 )",
-		"c ( y )",
+		"RUNG r4 (* @logix verbatim text: 'XIC(c)OSR(s2,x)OTE(y);'",
 		"c ( x )",
 		"c [ { n := 1 } | { m := 2 } ]",
 		"[ GT(n, 5) | LT(n, 1) ] [ { n := 3 } | { m := 4 } ]",
@@ -677,14 +676,15 @@ func TestBranchOutputsAndHoistedBlocks(t *testing.T) {
 			t.Errorf("missing %q in\n%s", want, src)
 		}
 	}
-	if strings.Count(src, "RUNG ") != 11 || strings.Contains(src, "os_r3") {
-		t.Errorf("want 11 rungs, no pulse tag:\n%s", src)
+	if strings.Count(src, "RUNG ") != 10 || strings.Contains(src, "os_r3") {
+		t.Errorf("want 10 rungs, no pulse tag:\n%s", src)
 	}
 }
 
 // Data instructions come across as assignments and write back as the
 // same instructions; CPT and CMP expressions survive with their function
-// names translated both ways.
+// names translated both ways. An XPY the writer gives back as a CPT: the
+// import's self-check keeps its rung as its Logix text.
 func TestDataInstructionsImportAndWriteBack(t *testing.T) {
 	tags := []string{"a:BOOL", "b:BOOL", "n:DINT", "m:DINT", "r:REAL", "q:REAL"}
 	doc := miniL5X(tags,
@@ -698,7 +698,7 @@ func TestDataInstructionsImportAndWriteBack(t *testing.T) {
 	)
 	p := mustImport(t, doc)
 	for _, nt := range p.Notes {
-		if nt.Rung >= 0 {
+		if nt.Rung >= 0 && (nt.Reason != "self-check" || nt.Rung != 5) {
 			t.Errorf("note: %s", nt)
 		}
 	}
@@ -709,7 +709,7 @@ func TestDataInstructionsImportAndWriteBack(t *testing.T) {
 		"a { n := (n + 3) * m - 7 } { r := SQRT(q) + ABS(r) ** 2.0 } { n := n MOD 4 } { r := TRUNC(q) }",
 		"GT(n + 1, m) LE(r * 2.0, q) EQ(n MOD 2, 0) ( b )",
 		"a [ { n := 1 } | b { n := 2 } ] ( b )",
-		"a { n := 0 } { r := 0.0 } { n := -m } { q := r ** 2.0 }",
+		"@logix verbatim text: 'XIC(a)CLR(n)CLR(r)NEG(m,n)XPY(r,2.0,q);'",
 		"GE(n, 0) LE(n, 100) ( b )",
 	} {
 		if !strings.Contains(src, want) {
@@ -728,7 +728,7 @@ func TestDataInstructionsImportAndWriteBack(t *testing.T) {
 		"XIC(a)CPT(n,((n + 3) * m) - 7)CPT(r,SQR(q) + (ABS(r) ** 2.0))CPT(n,n MOD 4)CPT(r,TRN(q));",
 		"CMP(n + 1 > m)CMP(r * 2.0 <= q)CMP(n MOD 2 = 0)OTE(b);",
 		"XIC(a)[MOVE(1,n) ,XIC(b) MOVE(2,n) ]OTE(b);",
-		"XIC(a)MOVE(0,n)MOVE(0.0,r)CPT(n,-m)CPT(q,r ** 2.0);",
+		"XIC(a)CLR(n)CLR(r)NEG(m,n)XPY(r,2.0,q);",
 		"LIMIT(0,n,100)OTE(b);",
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {

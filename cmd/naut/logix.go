@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/joyautomation/nautilus/internal/stproject"
 	"github.com/joyautomation/nautilus/lang/l5x"
 	"github.com/joyautomation/nautilus/logix/importer"
+	"github.com/joyautomation/nautilus/logix/stmap"
 	"github.com/joyautomation/nautilus/logix/writer"
 )
 
@@ -150,8 +152,10 @@ to a logixd agent on the licensed Windows machine (tools/logixd):
                                        --project's target.logix names the
                                        controller and says writes: allowed.
   naut logix download <proj.ACD>   Download a project to a controller.
-                                       STOPS it and resets tags; needs --yes --confirm <name>
-                                       and --project <dir> whose target.logix names the
+                                       Prints what it would lose and keeps the controller's
+                                       own project in a file; then --yes --confirm <name>
+                                       --plan <token> STOPS it and resets tags. Needs
+                                       --project <dir> whose target.logix names the
                                        controller and says downloads: allowed
                                        (its agent and serial, when set, must match);
                                        records an audit entry in its audit.path.
@@ -192,7 +196,8 @@ to a logixd agent on the licensed Windows machine (tools/logixd):
                                        on the controller named by
                                        target: logix — as an online edit
                                        (--online) or a download
-                                       (--download --yes). Experimental.
+                                       (--download prints its plan and the
+                                       command that confirms it). Experimental.
                                        "naut logix deploy -h" for the flags.
 
 Import flags:
@@ -301,6 +306,7 @@ func runLogixImport(args []string) int {
 	programs := fs.String("programs", "", "with --project: comma-separated Logix programs to import (default all)")
 	commPath := fs.String("comm-path", "", "with --project: the FactoryTalk Linx path for the manifest's target")
 	host := fs.String("host", "", "with --project: the controller's EtherNet/IP address for the manifest's target")
+	verbose := fs.Bool("verbose", false, "with --project: list every note, not one line per kind of \"not measured on a controller\" note")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -322,7 +328,7 @@ func runLogixImport(args []string) int {
 		if code := runLogixImportProject(f, *projectDir, importer.Options{
 			Programs: splitPatterns(*programs), CommPath: *commPath, Host: *host, Source: filepath.Base(fs.Arg(0)),
 			KeptTags: keptTagsByImport(raw),
-		}); code != 0 {
+		}, *verbose); code != 0 {
 			return code
 		}
 		writeImportBase(*projectDir, f, raw)
@@ -377,7 +383,7 @@ func runLogixImport(args []string) int {
 }
 
 // runLogixImportProject writes the brownfield import and its report.
-func runLogixImportProject(f *l5x.File, dir string, opts importer.Options) int {
+func runLogixImportProject(f *l5x.File, dir string, opts importer.Options, verbose bool) int {
 	opts.Written = writtenByImport
 	p, err := importer.Import(f, opts)
 	if err != nil {
@@ -412,6 +418,16 @@ func runLogixImportProject(f *l5x.File, dir string, opts importer.Options) int {
 	}
 	fmt.Printf("%s, %d complete; %s, %d carried\n",
 		plural(p.Routines, "ladder routine"), p.Complete, plural(p.Rungs, "rung"), p.Imported)
+	if p.ProtectedRoutines+p.ProtectedPrograms > 0 {
+		var what []string
+		if p.ProtectedRoutines > 0 {
+			what = append(what, plural(p.ProtectedRoutines, "routine"))
+		}
+		if p.ProtectedPrograms > 0 {
+			what = append(what, plural(p.ProtectedPrograms, "program"))
+		}
+		fmt.Printf("+ %s source-protected, not carried: naut cannot read them; a write onto an upload keeps them as the controller has them, and no tag they may name is taken for unused (see the notes)\n", strings.Join(what, " and "))
+	}
 	if n := p.CarriedTypes + p.CarriedAOIs; n > 0 {
 		fmt.Printf("%s and %s no program here uses are kept as the controller has them in %s; %s\n", plural(p.CarriedTypes, "type"), plural(p.CarriedAOIs, "Add-On Instruction"), importer.DefinitionsFile, howKeptGoBack(dir))
 	}
@@ -443,11 +459,10 @@ func runLogixImportProject(f *l5x.File, dir string, opts importer.Options) int {
 	if fbdTotal > 0 {
 		fmt.Printf("%s, %d complete\n", plural(fbdTotal, "FBD routine"), fbdComplete)
 	}
-	for _, n := range p.Notes {
-		if n.Rung < 0 {
-			fmt.Println("  note:", n)
-		}
+	for _, line := range projectNoteLines(p.Notes, verbose) {
+		fmt.Println(line)
 	}
+	fmt.Println(deployKeysLine(opts))
 	switch n := p.Routines - p.Complete + fbdTotal - fbdComplete; {
 	case n == 1:
 		fmt.Println("1 routine is incomplete: its file says so in the header, and `naut logix deploy` of it would leave logic out.")
@@ -455,6 +470,72 @@ func runLogixImportProject(f *l5x.File, dir string, opts importer.Options) int {
 		fmt.Printf("%d routines are incomplete: their files say so in the header, and `naut logix deploy` of one would leave logic out.\n", n)
 	}
 	return 0
+}
+
+// deployKeysLine says which target.logix keys the import left out and what
+// each is for, and only calls one needed that is: a deploy needs the
+// comm-path. The agent is optional ($NAUTILUS_LOGIXD_URL, then the default
+// URL; a key pins it), and the host is for `naut logix serve` and online
+// edits. writes, downloads and serial are left out on purpose: they are the
+// user's own edit.
+func deployKeysLine(opts importer.Options) string {
+	var parts []string
+	if opts.CommPath == "" {
+		parts = append(parts, "comm-path is needed to deploy (the FactoryTalk Linx path to the controller; set it, or import again with --comm-path)")
+	}
+	if opts.Host == "" {
+		parts = append(parts, "host is for naut logix serve and online edits (the controller's address; set it, or import again with --host)")
+	}
+	parts = append(parts, "agent is optional: the logixd URL comes from $NAUTILUS_LOGIXD_URL, then the default, unless you pin one with agent")
+	return "target.logix in " + project.ManifestName + ": " + strings.Join(parts, "; ") + ". writes:, downloads: and serial: are yours to add when you want them; the import never sets them"
+}
+
+// projectNoteLines are the import's notes that are not about one rung, one
+// line each, except that notes that say the same thing in the same words (the
+// "not measured on a controller" ones, #1842, repeated once per routine)
+// fold into one line: the note, a count and the places. Notes that differ in
+// any word, in the instruction they name or in whether nautilus faults the
+// scan, stay on lines of their own, so what a note says is never only behind
+// --verbose. verbose keeps every note on a line of its own.
+func projectNoteLines(notes []importer.Note, verbose bool) []string {
+	var lines []string
+	type group struct {
+		first  importer.Note
+		owners []string
+		n      int
+		at     int // its place in lines
+	}
+	groups := map[string]*group{}
+	for _, n := range notes {
+		if n.Rung >= 0 {
+			continue
+		}
+		if verbose || !strings.Contains(n.Text, stmap.NotMeasured) {
+			lines = append(lines, "  note: "+n.String())
+			continue
+		}
+		key := n.Reason + "\x00" + n.Why + "\x00" + n.Text
+		g := groups[key]
+		if g == nil {
+			g = &group{first: n, at: len(lines)}
+			groups[key] = g
+			lines = append(lines, "")
+		}
+		g.n++
+		if n.Owner != "" && !slices.Contains(g.owners, n.Owner) {
+			g.owners = append(g.owners, n.Owner)
+		}
+	}
+	for _, g := range groups {
+		if g.n == 1 {
+			lines[g.at] = "  note: " + g.first.String()
+			continue
+		}
+		one := g.first
+		one.Owner = ""
+		lines[g.at] = fmt.Sprintf("  note: %s (%s; in %s; --verbose lists each)", one.String(), plural(g.n, "time"), strings.Join(g.owners, ", "))
+	}
+	return lines
 }
 
 // howKeptGoBack says what sends the kept definitions of the project in dir.
@@ -542,8 +623,9 @@ func logixTypesHeader(f *l5x.File) string {
    Do not edit — re-run the import.
 
    These are the controller's own UDTs as IEC types. A Logix UDT's BOOL
-   members are exported as BIT overlays on a hidden byte host; the host is
-   dropped and the bits are declared as the BOOLs they were authored as. *)
+   members are exported as BIT overlays on a hidden byte host; the bits are
+   declared as the BOOLs they were authored as, each with the host and bit it
+   is (@logix bit), so a write of the type gives the hosts back. *)
 `, name)
 }
 
@@ -822,6 +904,11 @@ func runLogixWrite(args []string) int {
 		switch {
 		case *onto == "" || *projectDir == "" || fs.NArg() > 0:
 			fmt.Fprintln(os.Stderr, "usage: naut logix write --project DIR --onto UPLOAD.L5X -o OUT.L5X [--overwrite PROGRAM/ROUTINE]...")
+			if *onto == "" && *projectDir != "" {
+				if left := protectedRoutinesOf(*projectDir); left != "" {
+					fmt.Fprintf(os.Stderr, "naut logix write: a project is written onto a fresh upload of the controller (--onto), never alone: it is without %s, which nothing but Logix reads, so only the upload has them\n", left)
+				}
+			}
 			return 2
 		case len(bad) > 0:
 			fmt.Fprintf(os.Stderr, "naut logix write: %s: not with --onto; the project and the upload say it\n", strings.Join(bad, ", "))
@@ -884,7 +971,7 @@ func runLogixWrite(args []string) int {
 				return 2
 			}
 			if prog, rout := m.Target.Logix.ProgramOf(filepath.ToSlash(rel)); prog != nil {
-				fmt.Fprintf(os.Stderr, "naut logix write: %s is routine %s of Logix program %s (target.logix.programs in %s), and is not written alone: it would be a program of its own. Write the project onto a fresh upload of the controller: naut logix write --project DIR --onto UPLOAD.L5X -o OUT.L5X\n", rel, rout.Name, prog.Name, project.ManifestName)
+				fmt.Fprintf(os.Stderr, "naut logix write: %s is routine %s of Logix program %s (target.logix.programs in %s), and is not written alone: it would be a program of its own. Write the project onto a fresh upload of the controller: naut logix write --project DIR --onto UPLOAD.L5X -o OUT.L5X%s\n", rel, rout.Name, prog.Name, project.ManifestName, protectedNote(prog))
 				return 2
 			}
 		}
@@ -946,7 +1033,7 @@ func runLogixWrite(args []string) int {
 				opts.PeriodMs = t.PeriodMs
 			}
 			opts.Inits, opts.Descs, opts.Aliases, opts.Side = t.Inits, t.Descs, t.Aliases, t.Side
-			opts.LogixAttrs = t.LogixAttrs
+			opts.LogixAttrs, opts.ProgramTags = t.LogixAttrs, t.ProgramTags
 			opts.AllTags, opts.ControllerScoped, opts.Hardware = t.AllTags, t.ControllerScoped, t.Hardware
 			opts.Definitions = p.definitions.send()
 		} else if he, pe, de := (*hardwareError)(nil), (*projectError)(nil), (*definitionsError)(nil); errors.As(err, &he) || errors.As(err, &pe) || errors.As(err, &de) {
@@ -1028,4 +1115,30 @@ func checkBeforeWrite(who, path, target, noun string) int {
 		fmt.Fprintf(os.Stderr, "%s: naut check refuses this program (see above); %s\n", who, noun)
 	}
 	return code
+}
+
+// protectedNote says what a write leaves out of a program with
+// source-protected routines (project.LogixProgram.Protected): "" for none.
+func protectedNote(p *project.LogixProgram) string {
+	if len(p.Protected) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; program %s also has source-protected routine(s) %s, which nothing but Logix reads and no write of this project carries: the controller keeps them", p.Name, strings.Join(p.Protected, ", "))
+}
+
+// protectedRoutinesOf names the source-protected routines the project in
+// dir records, "Program/Routine, ...": "" for none, or a manifest that does
+// not read.
+func protectedRoutinesOf(dir string) string {
+	m, err := project.ReadManifest(os.DirFS(dir), "")
+	if err != nil || m.Target == nil || m.Target.Logix == nil {
+		return ""
+	}
+	var names []string
+	for _, p := range m.Target.Logix.Programs {
+		for _, r := range p.Protected {
+			names = append(names, p.Name+"/"+r)
+		}
+	}
+	return strings.Join(names, ", ")
 }

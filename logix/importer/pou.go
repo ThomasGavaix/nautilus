@@ -3,11 +3,13 @@ package importer
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
 	"github.com/joyautomation/nautilus/lang/l5x"
 	"github.com/joyautomation/nautilus/lang/lint"
+	"github.com/joyautomation/nautilus/lang/st"
 	"github.com/joyautomation/nautilus/logix/pragma"
 )
 
@@ -26,6 +28,10 @@ type scope struct {
 	// promoted renames program tags to <Program>_<Tag> controller tags,
 	// for a program with more than one routine.
 	promoted string
+	// only, when set, limits promoted to these program tags (lower-cased):
+	// a program of one routine promotes the structures that start at values
+	// (promotedStructs).
+	only map[string]bool
 	// im types a controller alias tag through its target (alias.go); nil
 	// in an Add-On Instruction, which has no alias tags.
 	im *importer
@@ -43,6 +49,10 @@ type scope struct {
 	// enableOut: an Add-On Instruction scope whose EnableOut is the
 	// block's ENO (aoiEnableOut): a body naming EnableOut names ENO.
 	enableOut bool
+	// held are the inputs (lower-cased) each Add-On Instruction instance
+	// (lower-cased) keeps at its stored value in a ladder routine: a call
+	// passes the instance's own parameter (noteHeld).
+	held map[string]map[string]bool
 }
 
 // found is one resolved operand base.
@@ -75,7 +85,7 @@ func (s *scope) lookup(base string) *found {
 		}
 		s.named[k] = true
 		f := &found{tag: t, name: l5x.Ident(t.Name), dtype: t.DataType, dims: t.Dimensions}
-		if s.promoted != "" {
+		if s.promotes(t) {
 			f.name = l5x.Ident(s.promoted) + "_" + f.name
 			f.ext = true
 			// The promoted name must be the program tag's alone: a
@@ -114,21 +124,32 @@ type decl struct {
 	Name, Type, Init string
 	Section          string // VAR_EXTERNAL | VAR | VAR_INPUT | VAR_OUTPUT | VAR_IN_OUT
 	Comment          string
+	// Desc is the tag's Logix description, written after Comment as the
+	// declaration's trailing comment (describe).
+	Desc string
 	// Pragma is the (* @logix ... *) text written on the line above, "" for none.
 	Pragma string
+	// ranTON: a TON call has run this timer (or an element of this array)
+	// as a plain TON, so it cannot become a TONR for another call.
+	ranTON bool
 }
 
 // pou is one emitted POU: a PROGRAM per routine, a FUNCTION_BLOCK per
 // Add-On Instruction.
 type pou struct {
-	kind     string // "PROGRAM" | "FUNCTION_BLOCK"
-	name     string
-	header   []string // comment lines under the POU line
-	pragma   string   // the (* @logix ... *) text on the line above the POU line
+	kind   string // "PROGRAM" | "FUNCTION_BLOCK"
+	name   string
+	header []string // comment lines under the POU line
+	pragma string   // the (* @logix ... *) text on the line above the POU line
+	// aoi and lost: for a block, the definition it comes from and the names
+	// of its local tags no declaration was made for (not-carried).
+	aoi      *l5x.AddOnInstruction
+	lost     map[string]bool
 	decls    []*decl
 	declIdx  map[string]*decl
 	rungs    []outRung
-	stText   string // an ST routine's text, identifiers mapped
+	lowered  []lowered // what each rung carried as ladder became (net.go)
+	stText   string    // an ST routine's text, identifiers mapped
 	complete bool
 	// gap says why an Add-On Instruction is not carried whole (a scan hook
 	// the import drops), "" when nothing is lost that way.
@@ -140,6 +161,23 @@ type pou struct {
 	// latchReads counts an FBD routine's reads a nautilus run sees
 	// differently from Logix (fbd.go).
 	latchReads int
+	// src and sc: for a ladder routine, the Logix routine and its scope;
+	// notLadder: its rungs kept as Logix text (true) or as a comment
+	// (false), by index; selfCheck: why the self-check marked it not
+	// complete (selfcheck.go).
+	src       *l5x.Routine
+	sc        *scope
+	notLadder map[int]bool
+	selfCheck string
+}
+
+// markSource records that source rung i is kept as Logix text (kept) or as
+// a comment, not lowered to ladder.
+func (p *pou) markSource(i int, kept bool) {
+	if p.notLadder == nil {
+		p.notLadder = map[int]bool{}
+	}
+	p.notLadder[i] = kept
 }
 
 type outRung struct {
@@ -272,9 +310,7 @@ func (p *pou) writeHeader(b *strings.Builder) {
 				fmt.Fprintf(b, " := %s", d.Init)
 			}
 			b.WriteString(";")
-			if d.Comment != "" {
-				fmt.Fprintf(b, " (* %s *)", safeComment(d.Comment))
-			}
+			b.WriteString(d.trailing())
 			b.WriteString("\n")
 		}
 		b.WriteString("END_VAR\n")
@@ -354,6 +390,8 @@ type jsrAt struct{ Sheet, X, Y int }
 // program tags its files declare (VAR) themselves.
 type progRecord struct {
 	Name, Main string
+	// Protected are the program's source-protected routines, which have no file.
+	Protected []string
 	// Split: the program became more than one nautilus program, or its
 	// main routine is a dispatcher with no file.
 	Split      bool
@@ -387,6 +425,11 @@ type dispatchText struct {
 // importProgram emits one POU per routine and returns their files.
 func (im *importer) importProgram(prog *l5x.Program, task *l5x.Task) ([]progFile, *progRecord) {
 	rec := &progRecord{Name: prog.Name, Main: prog.MainRoutineName, Vars: map[string]bool{}}
+	for _, e := range prog.EncodedRoutines {
+		if e.Name != "" { // one with no name cannot be listed: the note says it
+			rec.Protected = append(rec.Protected, e.Name)
+		}
+	}
 	local := map[string]*l5x.Tag{}
 	for _, t := range prog.Tags {
 		local[strings.ToLower(t.Name)] = t
@@ -430,7 +473,31 @@ func (im *importer) importProgram(prog *l5x.Program, task *l5x.Task) ([]progFile
 	if order != nil {
 		logic = byDispatch(logic, order)
 	}
-	multi := len(logic) > 1
+	// A source-protected routine is a routine too: it shares the program's
+	// tags with the others, which therefore become the project's.
+	multi := len(logic)+len(prog.EncodedRoutines) > 1
+	var starts map[string]bool
+	if !multi {
+		starts = im.promotedStructs(prog)
+		why := ""
+		if !im.soleProgram() {
+			why = "the project has more than one program"
+		}
+		if len(starts) > 0 && why == "" {
+			if im.starts == nil {
+				im.starts = map[string]map[string]bool{}
+			}
+			im.starts[prog.Name] = starts
+		} else {
+			for _, t := range prog.Tags {
+				// (An idle timer's loss is said by noteLostPresets.)
+				if starts[strings.ToLower(t.Name)] && !strings.EqualFold(t.DataType, "TIMER") {
+					im.proj.note(prog.Name, -1, "init", t.Name+" ("+logixTypeOf(t)+"): the export's start values are not carried, as "+why+"; the tag starts at zero")
+				}
+			}
+			starts = nil
+		}
+	}
 	owners := map[string]string{}
 	for _, r := range logic {
 		if r.Type != "RLL" {
@@ -461,6 +528,8 @@ func (im *importer) importProgram(prog *l5x.Program, task *l5x.Task) ([]progFile
 		if multi {
 			sc.promoted = prog.Name
 			name = l5x.Ident(prog.Name) + "_" + l5x.Ident(r.Name)
+		} else if len(starts) > 0 {
+			sc.promoted, sc.only = prog.Name, starts
 		}
 		scopes = append(scopes, sc)
 		p := &pou{kind: "PROGRAM", name: name}
@@ -492,8 +561,12 @@ func (im *importer) importProgram(prog *l5x.Program, task *l5x.Task) ([]progFile
 			im.lowerRoutine(sc, r, p)
 			file, lang = im.fileName(name, ".ld"), "ld"
 			im.proj.Files[file] = p.source(im.ldPragma())
+			im.ladders = append(im.ladders, ladderFile{file, sc.owner, p})
 			if !p.complete {
 				reasons = []string{fmt.Sprintf("%d of %d rungs carried", p.imported, p.total)}
+				if p.selfCheck != "" {
+					reasons = append(reasons, "self-check: "+p.selfCheck)
+				}
 			}
 		}
 		if !multi && order == nil && (lang == "ld" || lang == "st") {
@@ -517,6 +590,7 @@ func (im *importer) importProgram(prog *l5x.Program, task *l5x.Task) ([]progFile
 				rec.Vars[strings.ToLower(d.Name)] = true
 			}
 		}
+		im.noteLiteralNames(sc.owner, p)
 		pf := progFile{File: file, Program: prog.Name, Routine: r.Name, At: at[strings.ToLower(r.Name)]}
 		if order != nil && !calls(order, r.Name) {
 			pf.Unscheduled = true
@@ -528,7 +602,7 @@ func (im *importer) importProgram(prog *l5x.Program, task *l5x.Task) ([]progFile
 		})
 	}
 	if multi {
-		im.proj.note(prog.Name, -1, "promoted", fmt.Sprintf("%d routines: the program's tags become controller tags named %s_<Tag>, one PROGRAM per routine", len(logic), l5x.Ident(prog.Name)))
+		im.proj.note(prog.Name, -1, "promoted", fmt.Sprintf("%d routines: the program's tags become controller tags named %s_<Tag>, one PROGRAM per routine", len(logic)+len(prog.EncodedRoutines), l5x.Ident(prog.Name)))
 	}
 	rec.Split = multi || order != nil
 	rec.Files = files
@@ -553,6 +627,18 @@ func (im *importer) declareUnused(sc *scope, tags []*l5x.Tag, p *pou, unit strin
 		if sc.named[strings.ToLower(t.Name)] {
 			continue
 		}
+		// The block is here without this local: a write that sends the
+		// block would take it out of the controller's (not-carried).
+		markLost := func(p *pou) {
+			if p.aoi == nil {
+				return
+			}
+			if p.lost == nil {
+				p.lost = map[string]bool{}
+			}
+			p.lost[strings.ToLower(t.Name)] = true
+			p.pragma = aoiPragmaText(p.aoi, im.sealedLocals(p.aoi, p.lost))
+		}
 		f := sc.lookup(t.Name)
 		if f == nil || f.tag != t {
 			continue
@@ -563,6 +649,7 @@ func (im *importer) declareUnused(sc *scope, tags []*l5x.Tag, p *pou, unit strin
 			for _, o := range tags {
 				if o != t && strings.EqualFold(l5x.Ident(o.Name), f.name) {
 					im.proj.note(sc.owner, -1, "tag", fmt.Sprintf("%s: no %s names it, and it is not carried: its nautilus name %s is %s's", t.Name, unit, f.name, o.Name))
+					markLost(p)
 					break
 				}
 			}
@@ -570,14 +657,17 @@ func (im *importer) declareUnused(sc *scope, tags []*l5x.Tag, p *pou, unit strin
 		}
 		if f.refused != nil {
 			im.proj.note(sc.owner, -1, "tag", t.Name+": no "+unit+" names it, and it is not carried: "+f.refused.text)
+			markLost(p)
 			continue
 		}
 		if !im.declareFound(sc, p, f, "") {
 			im.proj.note(sc.owner, -1, "tag", fmt.Sprintf("%s (%s): no %s names it, and nautilus has no declaration for its type, so it is not carried", t.Name, logixTypeOf(t), unit))
+			markLost(p)
 			continue
 		}
 		added = true
 	}
+	im.noteLiteralNames(sc.owner, p) // a tag no rung names is declared too
 	return added
 }
 
@@ -716,7 +806,15 @@ func (im *importer) importAOI(a *l5x.AddOnInstruction) {
 		return
 	}
 	sc.enableOut = eno
-	p := &pou{kind: "FUNCTION_BLOCK", name: l5x.Ident(a.Name), gap: aoiScanGap(a), pragma: aoiPragmaText(a)}
+	p := &pou{kind: "FUNCTION_BLOCK", name: l5x.Ident(a.Name), gap: aoiScanGap(a), pragma: aoiPragmaText(a, im.sealedLocals(a, nil)), aoi: a}
+	for _, d := range []struct{ what, v string }{{"CreatedDate", a.CreatedDate}, {"EditedDate", a.EditedDate}} {
+		if _, ok := pragma.LogixDate(d.v); !ok {
+			im.proj.note(owner, -1, "aoi-date", fmt.Sprintf("%s %q is in no shape the Logix writer reads (2026-01-01T00:00:00.000Z): not carried, and the write-back has none", d.what, d.v))
+		}
+	}
+	if _, ok := pragma.LogixSoftwareRevision(a.SoftwareRevision); !ok {
+		im.proj.note(owner, -1, "aoi-software-revision", fmt.Sprintf("SoftwareRevision %q is in no shape the Logix writer reads (v38.01): not carried, and the write-back has none", a.SoftwareRevision))
+	}
 	if p.gap != "" {
 		im.proj.note(owner, -1, "aoi-scan", p.gap)
 	}
@@ -750,7 +848,9 @@ func (im *importer) importAOI(a *l5x.AddOnInstruction) {
 		if sec == "" {
 			continue
 		}
-		p.declare(decl{Name: l5x.Ident(pr.Name), Type: typ, Section: sec, Init: paramDefault(pr), Comment: firstLine(pr.Description), Pragma: paramPragma(pr, func(s string) { im.proj.note(owner, -1, "radix", s) })})
+		d := decl{Name: l5x.Ident(pr.Name), Type: typ, Section: sec, Init: paramDefault(pr), Pragma: paramPragma(pr, func(s string) { im.proj.note(owner, -1, "radix", s) })}
+		im.describe(owner, &d, pr.Description)
+		p.declare(d)
 	}
 	if eno {
 		// Power leaves the block on ENO, which the body presets to TRUE
@@ -767,19 +867,20 @@ func (im *importer) importAOI(a *l5x.AddOnInstruction) {
 		// all the same: declared, as a ladder instruction's is.
 		im.declareUnused(sc, a.LocalTags, p, "statement")
 		p.markGap()
-		im.proj.Files["lib/"+im.fileName(p.name, ".st")] = p.stSource(logic.Text)
+		im.noteLiteralNames(owner, p)
+		im.addLib(im.fileName(p.name, ".st"), p.stSource(logic.Text))
 		return
 	}
 	if logic.Type == "FBD" {
 		fl := im.lowerFBD(sc, logic, p)
 		// The same for a local tag no block or wire names.
 		im.declareUnused(sc, a.LocalTags, p, "block")
+		im.noteLiteralNames(owner, p)
 		if p.gap != "" {
 			fl.refused = append(fl.refused, p.gap)
 		}
 		p.markGap()
-		file := "lib/" + im.fileName(p.name, ".fbd")
-		im.proj.Files[file] = im.fbdSource(p, fl)
+		file := im.addLib(im.fileName(p.name, ".fbd"), im.fbdSource(p, fl))
 		// An AOI's body is a routine too: its completeness is reported
 		// like a program routine's (a routine calling the AOI runs it).
 		im.proj.RoutineResults = append(im.proj.RoutineResults, RoutineResult{
@@ -796,7 +897,9 @@ func (im *importer) importAOI(a *l5x.AddOnInstruction) {
 	// same: declared, as a program's is (#1877).
 	im.declareUnused(sc, a.LocalTags, p, "rung")
 	p.markGap()
-	im.proj.Files["lib/"+im.fileName(p.name, ".ld")] = p.source(im.ldPragma())
+	im.noteLiteralNames(owner, p)
+	file := im.addLib(im.fileName(p.name, ".ld"), p.source(im.ldPragma()))
+	im.ladders = append(im.ladders, ladderFile{file, sc.owner, p})
 }
 
 // sharedInstance reports an Add-On Instruction instance that routines
@@ -867,7 +970,8 @@ func (im *importer) sharedBlock(sc *scope, f *found) (shared, global bool) {
 }
 
 // namedElsewhere reports a tag another routine of its program (or, for a
-// controller tag, any routine) names.
+// controller tag, any routine) names. A source-protected routine is not
+// looked in: nautilus never runs it, and no fold or drop rests on this.
 func (im *importer) namedElsewhere(sc *scope, f *found) bool {
 	re := regexp.MustCompile(`(^|[^a-z0-9_.])` + regexp.QuoteMeta(strings.ToLower(f.tag.Name)) + `($|[^a-z0-9_])`)
 	for _, p := range im.file.Controller.Programs {
@@ -929,6 +1033,57 @@ func firstLine(s string) string {
 
 var identRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)`)
 
+// literalTagsNamed lists the tags named TRUE or FALSE (any case) that ST text
+// names by a bare name, once each, as the text spells them first: a name
+// after a dot is a member, and a string or a comment names nothing.
+func literalTagsNamed(sc *scope, text string) []string {
+	var out []string
+	seen := map[string]bool{}
+	toks, _ := tokens(text)
+	for i, t := range toks {
+		if t.Type != st.TokenTrue && t.Type != st.TokenFalse {
+			continue
+		}
+		qualified := i > 1 && toks[i-1].Type == st.TokenDot && qualifiedBy(text, toks[i-2])
+		if i > 0 && toks[i-1].Type == st.TokenDot && !qualified {
+			continue // a member (`\Prog.True`, a program's tag, is not one)
+		}
+		k := strings.ToLower(t.Literal)
+		if !seen[k] && (qualified || sc.lookup(t.Literal) != nil) {
+			seen[k] = true
+			out = append(out, t.Literal)
+		}
+	}
+	return out
+}
+
+// noteLiteralNames says, once for each name a pou declares, which of the pou's names are a tag
+// called TRUE or FALSE that came in escaped (True_): a program's tag, a
+// block's local or parameter, in a body of any language.
+func (im *importer) noteLiteralNames(owner string, p *pou) {
+	for _, d := range p.decls {
+		if k := strings.ToLower(d.Name); k != "true_" && k != "false_" || im.litNoted[owner+"|"+k] {
+			continue
+		}
+		if im.litNoted == nil {
+			im.litNoted = map[string]bool{}
+		}
+		im.litNoted[owner+"|"+strings.ToLower(d.Name)] = true
+		im.proj.note(owner, -1, "true-false-tag-name", fmt.Sprintf("tag %s comes in as %s: TRUE and FALSE are literals in nautilus, so `naut logix write` refuses that name until the tag is renamed (in Logix, then export again)", strings.TrimSuffix(d.Name, "_"), d.Name))
+	}
+}
+
+// qualifiedBy says the token is the program name of a `\Prog.Tag`.
+func qualifiedBy(text string, t st.Token) bool {
+	return t.Off > 0 && t.Off <= len(text) && text[t.Off-1] == '\\'
+}
+
+// literalTagWhy is why a routine, or an FBD sheet, that names a tag called TRUE
+// or FALSE is not carried.
+func literalTagWhy(name, where, what string) string {
+	return fmt.Sprintf("%s is a tag, and %s names it: Logix reads the tag there, and nautilus's TRUE and FALSE are the literals, so the %s is not carried; rename the tag in Logix and export again", name, where, what)
+}
+
 // lowerST declares what an ST routine refers to. The text is carried as
 // written but for the string instructions, a string's .LEN and the REAL
 // stored into an integer, which Logix spells otherwise (strings.go, each
@@ -937,8 +1092,16 @@ var identRe = regexp.MustCompile(`(?:^|[^A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_]*)`)
 // `naut check`'s to report line by line.
 func (im *importer) lowerST(sc *scope, r *l5x.Routine, p *pou) {
 	seen := map[string]bool{}
-	renames := map[string]string{}
+	renames := map[string]string{} // by lower-cased name: Logix names ignore case
+	spelled := map[string]string{} // the first spelling of each
 	refused := false
+	// A tag called TRUE or FALSE: Logix's ST reads the tag where nautilus's
+	// reads the literal, so the text cannot be carried (measured: with a tag
+	// True at 0, `y := True` gave 0).
+	for _, n := range literalTagsNamed(sc, r.Text) {
+		refused = true
+		im.proj.note(sc.owner, -1, "true-false-tag", literalTagWhy(n, "the ST text", "routine"))
+	}
 	rewritten, rw := im.rewriteST(sc, r.Text)
 	for _, m := range identRe.FindAllStringSubmatch(rewritten, -1) {
 		name := m[1]
@@ -947,6 +1110,11 @@ func (im *importer) lowerST(sc *scope, r *l5x.Routine, p *pou) {
 			continue
 		}
 		seen[k] = true
+		if k == "true" || k == "false" {
+			// The literal: the import's own spelling of a BOOL's 1 and 0, or
+			// the text's (a tag of that name was refused above). Never a tag.
+			continue
+		}
 		f := sc.lookup(name)
 		if f == nil {
 			continue
@@ -963,27 +1131,16 @@ func (im *importer) lowerST(sc *scope, r *l5x.Routine, p *pou) {
 		}
 		im.declareFound(sc, p, f, "")
 		if f.name != name {
-			renames[name] = f.name
+			renames[k] = f.name
+			spelled[k] = name
 		}
 	}
-	text := rewritten
-	if len(renames) > 0 {
-		// A promoted program tag or an escaped keyword: the text follows
-		// the declaration, identifier by identifier.
-		text = identRe.ReplaceAllStringFunc(text, func(tok string) string {
-			i := strings.IndexFunc(tok, func(r rune) bool { return r == '_' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z' })
-			if i < 0 {
-				return tok
-			}
-			if to, ok := renames[tok[i:]]; ok {
-				return tok[:i] + to
-			}
-			return tok
-		})
-	}
+	// A promoted program tag, an escaped keyword, a member: the text
+	// follows the declaration, identifier by identifier.
+	text := respellST(rewritten, renames)
 	back := map[string]string{}
-	for from, to := range renames {
-		back[strings.ToLower(to)] = from
+	for k, to := range renames {
+		back[strings.ToLower(to)] = spelled[k]
 	}
 	text = rw.aoiPass(text, func(n string) string {
 		if o, ok := back[strings.ToLower(n)]; ok {
@@ -1058,7 +1215,7 @@ func (p *pou) stSource(text string) []byte {
 			if d.Init != "" {
 				fmt.Fprintf(&b, " := %s", d.Init)
 			}
-			b.WriteString(";\n")
+			b.WriteString(";" + d.trailing() + "\n")
 		}
 		b.WriteString("END_VAR\n")
 	}
@@ -1136,7 +1293,8 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 		if _, ok := p.declIdx[k]; ok {
 			return true
 		}
-		d := decl{Name: l5x.Ident(f.tag.Name), Type: m.block, Section: "VAR", Comment: firstLine(f.tag.Description)}
+		d := decl{Name: l5x.Ident(f.tag.Name), Type: m.block, Section: "VAR"}
+		im.describe(sc.owner, &d, f.tag.Description)
 		if im.promotedLocal(f) {
 			f.name = d.Name
 		} else if f.ext && sc.ctrl != nil {
@@ -1153,6 +1311,12 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 		if blockType != "" && blockType != "TON" {
 			return false
 		}
+		p.declare(decl{Name: f.name, Type: "TON", Section: "VAR_EXTERNAL"})
+		return true
+	}
+	if up == "TIMER" && f.tag != nil && f.dims == "" && f.ext && blockType == "" && sc != nil && sc.promoted != "" && sc.only[strings.ToLower(f.tag.Name)] && sc.local[strings.ToLower(f.tag.Name)] == f.tag {
+		// An idle timer the program's start values made a tag of the project
+		// (idleTimer): a global TON in the tag file, named <Program>_<Tag>.
 		p.declare(decl{Name: f.name, Type: "TON", Section: "VAR_EXTERNAL"})
 		return true
 	}
@@ -1174,12 +1338,16 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 				have = have[i+4:]
 			}
 			if blockType != "" && have != blockType {
-				if have == "TON" && blockType == "TONR" {
+				// Declared a TON by a member it was read through, it is
+				// the TONR its call runs; one a TON call ran stays a TON:
+				// an array holds one block type for all its elements.
+				if have == "TON" && blockType == "TONR" && !d.ranTON {
 					d.Type = strings.Replace(d.Type, "TON", "TONR", 1)
 					return true
 				}
 				return false
 			}
+			d.ranTON = d.ranTON || blockType == "TON"
 			return true
 		}
 		if f.dims != "" {
@@ -1190,7 +1358,8 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 			}
 			typ = fmt.Sprintf("ARRAY [0..%d] OF %s", n-1, typ)
 		}
-		d := decl{Name: l5x.Ident(f.tag.Name), Type: typ, Section: "VAR", Comment: firstLine(f.tag.Description)}
+		d := decl{Name: l5x.Ident(f.tag.Name), Type: typ, Section: "VAR", ranTON: blockType == "TON"}
+		im.describe(sc.owner, &d, f.tag.Description)
 		if f.ext && sc.ctrl != nil && !im.promotedLocal(f) {
 			d.Comment = strings.TrimSpace(movedComment + d.Comment)
 			im.movedInstance(f)
@@ -1203,7 +1372,8 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 	if !ok {
 		return false
 	}
-	d := decl{Name: f.name, Type: typ, Section: "VAR", Comment: firstLine(descOf(f))}
+	d := decl{Name: f.name, Type: typ, Section: "VAR"}
+	im.describe(sc.owner, &d, descOf(f))
 	if a := im.aois[strings.ToLower(f.dtype)]; a != nil {
 		// An Add-On Instruction instance is a block instance: program-local.
 		if f.dims != "" {
@@ -1223,8 +1393,12 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 		}
 		// An FBD routine initializes its instances where it lowers the
 		// call (it knows which pins a wire feeds); the others from here.
-		if f.tag != nil && sc.routine != nil && sc.routine.Type != "FBD" {
-			d.Init = aoiInstanceInit(a, f.tag.Value, im, sc.routine.Type == "RLL")
+		if f.tag != nil {
+			held := sc.held[strings.ToLower(f.tag.Name)]
+			// No routine, but held: an Add-On Instruction's ladder body.
+			if sc.routine != nil && sc.routine.Type != "FBD" || sc.routine == nil && sc.held != nil {
+				d.Init = aoiInstanceInit(a, f.tag.Value, im, held)
+			}
 		}
 		d.Pragma = localPragma(sc, f)
 		p.declare(d)
@@ -1235,7 +1409,7 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 			im.external[strings.ToLower(f.tag.Name)] = true
 		}
 		d.Section = "VAR_EXTERNAL"
-		d.Comment = ""
+		d.Comment, d.Desc = "", ""
 	} else if f.tag != nil {
 		d.Init = initText(f.tag.Value, up)
 		if why := im.stringRefused(f.dtype, f.tag.Value); why != "" {
@@ -1257,21 +1431,22 @@ func (im *importer) declareFound(sc *scope, p *pou, f *found, blockType string) 
 // from the export's stored values: `(Gain := 3, Raw := 0)`, every
 // parameter whose stored value differs from the parameter's default (a
 // stored 0 against a default of 27648 is carried as 0), in definition
-// order. Left out: Required inputs and InOuts (a call binds them), and
-// every input when inputsBound (a ladder call lists them all),
+// order. Left out: Required inputs and InOuts (a call binds them), except
+// one in held (the call passes the instance's own parameter, so it keeps
+// the stored value),
 // EnableIn/EnableOut, array and non-scalar parameters, and outputs the
 // body overwrites on every run (a snapshot, aoisnap.go). "" when nothing
 // differs or the export stores no values. skipped says a call can be
 // skipped (its rung has a condition ahead of the call), so the body does not
 // rewrite the outputs on every scan and a snapshot is a value to keep.
-func aoiInstanceInit(a *l5x.AddOnInstruction, value any, im *importer, inputsBound bool, skipped ...bool) string {
-	order, lits, _ := aoiCarried(a, value, im, inputsBound, skipped...)
+func aoiInstanceInit(a *l5x.AddOnInstruction, value any, im *importer, held map[string]bool, skipped ...bool) string {
+	order, lits, _ := aoiCarried(a, value, im, held, skipped...)
 	return initList(order, lits)
 }
 
 // aoiCarried is the parameters aoiInstanceInit carries, in order, as
 // literals and as the export's own values (a tag file's init: takes values).
-func aoiCarried(a *l5x.AddOnInstruction, value any, im *importer, inputsBound bool, skipped ...bool) (order []string, lits map[string]string, vals map[string]any) {
+func aoiCarried(a *l5x.AddOnInstruction, value any, im *importer, held map[string]bool, skipped ...bool) (order []string, lits map[string]string, vals map[string]any) {
 	m, ok := value.(map[string]any)
 	if !ok {
 		return nil, nil, nil
@@ -1286,7 +1461,8 @@ func aoiCarried(a *l5x.AddOnInstruction, value any, im *importer, inputsBound bo
 	for i := range a.Parameters {
 		pr := &a.Parameters[i]
 		if strings.EqualFold(pr.Name, "EnableIn") || strings.EqualFold(pr.Name, "EnableOut") ||
-			pr.Required || pr.Usage == "InOut" || pr.Dimension > 0 || (inputsBound && pr.Usage == "Input") {
+			pr.Usage == "InOut" || pr.Dimension > 0 ||
+			(pr.Required && !held[strings.ToLower(pr.Name)]) {
 			continue
 		}
 		if pr.Usage == "Output" && im.snaps[a][strings.ToLower(pr.Name)] && !(len(skipped) > 0 && skipped[0]) {
@@ -1313,7 +1489,7 @@ func aoiCarried(a *l5x.AddOnInstruction, value any, im *importer, inputsBound bo
 // instance: a block instance is a program's in nautilus, and the
 // manifest's target.logix.controller-scoped puts it back at controller
 // scope when the program is written as Logix (#371).
-const movedComment = "controller-scoped in the export, and written back there (target.logix.controller-scoped in nautilus.yaml). "
+const movedComment = l5x.NoteMoved
 
 // movedInstance records a controller tag the import declared as a block
 // instance inside a program: it is program-scoped now, so the tag file
@@ -1455,9 +1631,10 @@ func localPragma(sc *scope, f *found) string {
 
 // aoiPragmaText is the pragma on a block's FUNCTION_BLOCK line: its
 // definition's revision, vendor and class where they differ from the
-// writer's own (1.0, Standard; no Vendor attribute).
-func aoiPragmaText(a *l5x.AddOnInstruction) string {
-	var at pragma.Attrs
+// writer's own (1.0, Standard; no Vendor attribute), and the local tags the
+// block here is without (sealedLocals).
+func aoiPragmaText(a *l5x.AddOnInstruction, notCarried string) string {
+	at := pragma.Attrs{NotCarried: notCarried}
 	if a.Revision != "" && a.Revision != "1.0" {
 		at.Revision = a.Revision
 	}
@@ -1472,8 +1649,154 @@ func aoiPragmaText(a *l5x.AddOnInstruction) string {
 	}
 	// The header as the export has it, Description included, so the write-
 	// back stamps nothing of its own on an imported definition.
-	at.CreatedBy, at.CreatedDate, at.EditedBy, at.EditedDate = a.CreatedBy, a.CreatedDate, a.EditedBy, a.EditedDate
-	at.SoftwareRev = a.SoftwareRevision
+	at.CreatedBy, at.EditedBy = a.CreatedBy, a.EditedBy
+	at.CreatedDate, _ = pragma.LogixDate(a.CreatedDate)
+	at.EditedDate, _ = pragma.LogixDate(a.EditedDate)
+	at.SoftwareRev, _ = pragma.LogixSoftwareRevision(a.SoftwareRevision)
 	at.Description, at.DescriptionSet, at.HeaderSet = a.Description, true, true
 	return at.Text()
+}
+
+// sealedLocals are a's local tags whose type is a source-protected Add-On
+// Instruction of the export, "H : Sealed1, K : Sealed2[4]": the export holds
+// such a type encoded, so nautilus has nothing to declare the tag with, and
+// the block goes into the project without it.
+//
+// lost names more of a's locals (lower case) that nothing declared, a
+// CONTROL no rung names: the block is without them as well.
+func (im *importer) sealedLocals(a *l5x.AddOnInstruction, lost map[string]bool) string {
+	var out []string
+	for _, t := range a.LocalTags {
+		if lost[strings.ToLower(t.Name)] || slices.ContainsFunc(im.file.Controller.EncodedAOIs, func(e *l5x.EncodedAOI) bool { return strings.EqualFold(e.Name, t.DataType) }) {
+			out = append(out, t.Name+" : "+logixTypeOf(t))
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// respellST follows the declarations in an ST routine's code, identifier by
+// identifier: a tag named in renames (by lower-cased name; a promoted program tag, an escaped
+// keyword) as its declaration is, and a member after a dot as the member's
+// declaration is (Constant.To is Constant_.To_). Comments and string
+// literals stay byte for byte.
+func respellST(text string, renames map[string]string) string {
+	var b strings.Builder
+	afterDot := false
+	for i := 0; i < len(text); {
+		c := text[i]
+		switch {
+		case c == '/' && i+1 < len(text) && text[i+1] == '/':
+			j := strings.IndexByte(text[i:], '\n')
+			if j < 0 {
+				j = len(text) - i
+			}
+			b.WriteString(text[i : i+j])
+			i += j
+		case st.BlockCommentOpens(text, i):
+			end, _ := st.BlockCommentEnd(text, i)
+			b.WriteString(text[i:end])
+			i = end
+		case c == '\'':
+			j := i + 1
+			for j < len(text) && text[j] != '\'' && text[j] != '\n' {
+				if text[j] == '$' {
+					j++
+				}
+				j++
+			}
+			j = min(j+1, len(text))
+			b.WriteString(text[i:j])
+			i, afterDot = j, false
+		case c >= '0' && c <= '9':
+			j := i
+			for j < len(text) && (text[j] >= '0' && text[j] <= '9' || text[j] >= 'A' && text[j] <= 'Z' || text[j] >= 'a' && text[j] <= 'z' || text[j] == '_' || text[j] == '#') {
+				j++
+			}
+			b.WriteString(text[i:j])
+			i, afterDot = j, false
+		case c == '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z':
+			j := i
+			for j < len(text) && (text[j] == '_' || text[j] >= '0' && text[j] <= '9' || text[j] >= 'A' && text[j] <= 'Z' || text[j] >= 'a' && text[j] <= 'z') {
+				j++
+			}
+			word := text[i:j]
+			if afterDot {
+				word = l5x.Ident(word)
+			} else if to, ok := renames[strings.ToLower(word)]; ok {
+				word = to
+			}
+			b.WriteString(word)
+			i, afterDot = j, false
+		case c == '.' && !(i+1 < len(text) && text[i+1] == '.'):
+			b.WriteByte(c)
+			i++
+			afterDot = true
+		case c == ' ' || c == '\t' || c == '\r' || c == '\n':
+			b.WriteByte(c)
+			i++
+		default:
+			b.WriteByte(c)
+			i, afterDot = i+1, false
+		}
+	}
+	return b.String()
+}
+
+// describe gives d a tag's Logix description: its declaration's trailing
+// comment, every line of it, which the writer reads back as the tag's
+// description (writer.declDescription). A description a comment cannot hold
+// exactly (a line with blanks at its ends, an unbalanced comment mark, a
+// start with @) stays as it was before: its first line, safe to read as a
+// comment, and one note naming the tag.
+func (im *importer) describe(owner string, d *decl, desc string) {
+	desc = strings.ReplaceAll(desc, "\r\n", "\n")
+	if strings.TrimSpace(desc) == "" {
+		return
+	}
+	if commentHolds(desc) {
+		d.Desc = desc
+		return
+	}
+	d.Comment = firstLine(desc)
+	im.proj.note(owner, -1, "desc", d.Name+": its description cannot be a declaration's comment (it has a line with blanks at its ends, a comment mark that does not pair, or starts with @ or like a note of the import's own): only its first line is carried")
+}
+
+// commentHolds: desc is what a (* … *) trailing comment gives back exactly
+// (the writer trims each line, so a line has no blank at its ends).
+func commentHolds(desc string) bool {
+	if desc != strings.TrimSpace(desc) || strings.HasPrefix(desc, "@") || l5x.StartsLikeNote(desc) {
+		return false
+	}
+	for _, l := range strings.Split(desc, "\n") {
+		if l != strings.TrimSpace(l) || strings.ContainsAny(l, "\r\x00") {
+			return false
+		}
+	}
+	depth := 0
+	for i := 0; i+1 < len(desc); i++ {
+		switch desc[i : i+2] {
+		case "(*":
+			depth++
+			i++
+		case "*)":
+			if depth--; depth < 0 {
+				return false
+			}
+			i++
+		}
+	}
+	return depth == 0
+}
+
+// trailing is the declaration's trailing comment, its note then its
+// description, "" for neither; a description's later lines are indented.
+func (d decl) trailing() string {
+	if d.Comment == "" && d.Desc == "" {
+		return ""
+	}
+	c := safeComment(d.Comment)
+	if d.Desc != "" {
+		c = strings.TrimSpace(c + " " + d.Desc)
+	}
+	return " (* " + strings.ReplaceAll(c, "\n", "\n        ") + " *)"
 }

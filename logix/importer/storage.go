@@ -5,9 +5,15 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 
+	"github.com/joyautomation/nautilus/lang/fbcatalog"
+	"github.com/joyautomation/nautilus/lang/fbd"
 	"github.com/joyautomation/nautilus/lang/l5x"
+	"github.com/joyautomation/nautilus/lang/ld"
+	"github.com/joyautomation/nautilus/lang/st"
 	"github.com/joyautomation/nautilus/logix/pragma"
+	"github.com/joyautomation/nautilus/logix/writer"
 )
 
 // storage.go: whether a one-shot's storage bit is the one-shot's alone.
@@ -36,6 +42,9 @@ func (rt *routine) sharedONS(terms []l5x.Term) *refusal {
 		if why == "" {
 			why = rt.namedElsewhere(in, 0, nil, nil)
 		}
+		if why == "" {
+			why = rt.aliasedStorage(in.Args[0])
+		}
 		if why != "" {
 			ref = refuse("ONS", "%s", why)
 		}
@@ -51,6 +60,22 @@ func indexedStorage(self *l5x.Instr) string {
 		return fmt.Sprintf("a variable index picks its storage bit %s, and nautilus's edge coil has one edge memory for every element", st)
 	}
 	return ""
+}
+
+// aliasedStorage says why a storage bit of the controller's that an alias
+// tag reaches is not the one-shot's alone, though no logic names the alias:
+// naut check refuses the marker by the same rule, and an HMI may read it.
+func (rt *routine) aliasedStorage(st string) string {
+	if rt.sc.routine == nil || rt.im.aliases().at(rt.sc.routine.Owner, baseOf(st)).scope != "" {
+		return ""
+	}
+	aliases := map[string]string{}
+	for _, t := range rt.im.file.Controller.Tags {
+		if target := strings.TrimSpace(t.AliasFor); target != "" {
+			aliases[t.Name] = target
+		}
+	}
+	return writer.AliasedStorage(aliases, st)
 }
 
 // ioStorage says why a storage bit that is an I/O point, by name or through
@@ -331,6 +356,11 @@ func (rt *routine) namedElsewhere(self *l5x.Instr, arg int, readsHere, readsOthe
 
 	x := rt.im.aliases()
 	tags := x.reach(rt.sc.routine.Owner, base)
+	// the scope of the tag a source-protected routine would have to name
+	scope := ""
+	if f := rt.sc.lookup(base); f != nil && f.tag != nil {
+		scope = f.tag.Scope
+	}
 	if where := here(newTagNames(rt.aliasNames(base))); where != "" {
 		return why + where
 	}
@@ -376,6 +406,14 @@ func (rt *routine) namedElsewhere(self *l5x.Instr, arg int, readsHere, readsOthe
 		if where := message(p.Tags, names); where != "" {
 			return why + where
 		}
+		// a source-protected routine names what it likes of its program
+		// and of the controller
+		if len(p.EncodedRoutines) > 0 && (scope == "" || strings.EqualFold(scope, p.Name)) {
+			return why + "source-protected routine " + p.Name + "/" + p.EncodedRoutines[0].Name + ", which may name it"
+		}
+	}
+	if len(rt.im.file.Controller.EncodedPrograms) > 0 && scope == "" {
+		return why + "source-protected program " + rt.im.file.Controller.EncodedPrograms[0].Name + ", which may name it"
 	}
 	return ""
 }
@@ -401,10 +439,324 @@ func (im *importer) holdsMessage(dt string, depth int) bool {
 	return false
 }
 
-// splitONS is why a rung whose ONS drives anything but one OTE keeps its
-// Logix text: in nautilus the pulse would need a tag of its own and a rung
-// of its own, and the controller has neither.
-const splitONS = "a one-shot mid-rung that drives anything but one OTE at the end of the rung: nautilus would need a pulse tag and a second rung the controller does not have"
+// splitONS is why a rung with an ONS in a branch leg, not right behind the
+// one contact at the head of a leg the rail feeds, keeps its Logix text: in
+// nautilus the pulse would need a tag of its own and a rung of its own, and
+// the controller has neither.
+const splitONS = "a one-shot inside a branch leg, behind more than the one contact at the head of a leg the rail feeds: nautilus would need a pulse tag and a second rung the controller does not have"
+
+// rungsONS is why a rung whose one-shot of a whole condition is carried
+// must stay one rung.
+const rungsONS = "a one-shot mid-rung on a rung that nautilus would split around a timer, counter or message with logic after it: written back it would be more than the one rung the controller has"
+
+// pulseType is the block an ONS of a whole condition becomes, the IEC
+// rising edge: the rung's power drives its CLK and leaves from its Q.
+const pulseType = "R_TRIG"
+
+// carryPulse carries the ONS terms[i], which sees the power of the rung so
+// far, as the edge block inst:R_TRIG(), its storage bit named in the header
+// (@logix ONS inst=st), and returns inst. The writer writes the ONS back on
+// the bit, and no tag for the instance. The instance is declared with the
+// marker, when the whole rung is carried (lower). behind: something nautilus
+// folded ahead of terms already stands on the rung.
+//
+// The rung is refused, and keeps its Logix text, where the writer would not
+// give the same rung back, or nautilus's block would not do what the ONS
+// does: in a branch leg, with nothing ahead that can stop the power or
+// behind the first-scan bit (the prescan sets the storage bit, so Logix's
+// never fires; nautilus's would, once),
+// beside another one-shot, ahead of an Add-On Instruction call, or on a rung
+// that the import or the writer spells another way (a NOP, a condition that
+// drives nothing, coils in series at the rung's end).
+func (rt *routine) carryPulse(ons *l5x.Instr, terms []l5x.Term, i int, behind bool) (string, *refusal) {
+	if len(ons.Args) != 1 {
+		return "", refuse("ONS", "not one operand")
+	}
+	if len(terms) != len(rt.onRung) || &terms[0] != &rt.onRung[0] {
+		return "", refuse("ONS", "%s", splitONS)
+	}
+	if !behind && !rt.im.stopsPower(terms[:i]) {
+		return "", refuse("ONS", "a one-shot with nothing ahead of it that can be false: it never fires on the controller, and nautilus's would on the first scan")
+	}
+	why := ""
+	walkTerms(rt.allRung, func(in *l5x.Instr) {
+		switch m := strings.ToUpper(in.Mnemonic); {
+		case in == ons || why != "":
+		case m == "ONS" || m == "OSR" || m == "OSF":
+			why = "a one-shot mid-rung beside another one-shot (" + instrText(in) + ") on the same rung"
+		}
+	})
+	walkTerms(terms[i+1:], func(in *l5x.Instr) {
+		if why == "" && rt.im.aois[strings.ToLower(in.Mnemonic)] != nil {
+			why = "a one-shot mid-rung ahead of a call of the Add-On Instruction " + in.Mnemonic
+		}
+	})
+	walkTerms(terms[:i], func(in *l5x.Instr) {
+		if why == "" && slices.ContainsFunc(in.Args, func(a string) bool { return strings.Contains(strings.ToUpper(a), "S:FS") }) {
+			why = "a one-shot mid-rung behind the first-scan bit S:FS: the controller sets the storage bit before that scan, and nautilus's would fire on it"
+		}
+	})
+	if why == "" && rt.endsInCondition([][]l5x.Term{terms}) {
+		why = "a one-shot mid-rung on a rung that ends in a condition, which drives nothing"
+	}
+	if why != "" {
+		return "", refuse("ONS", "%s", why)
+	}
+	st, err := rt.ref(ons.Args[0], "")
+	if err != nil {
+		return "", err
+	}
+	rt.markWritten(ons.Args[0])
+	inst := rt.pulseName(st)
+	rt.pulses[inst] = true
+	rt.onsEdges = append(rt.onsEdges, onsEdge{edge: inst, kind: pulseType, carried: true})
+	rt.oneShots = append(rt.oneShots, pragma.OneShot{Instr: "ONS", Storage: st, Edge: inst})
+	return inst, nil
+}
+
+// pulsed reports whether the rung being lowered carries a one-shot of a
+// whole condition.
+func (rt *routine) pulsed() bool {
+	return slices.ContainsFunc(rt.oneShots, func(s pragma.OneShot) bool { return rt.pulses[s.Edge] })
+}
+
+// pulseBack refuses a rung carrying a one-shot of a whole condition that the
+// Logix writer would not give back as the controller has it, byte for byte:
+// it was exact as Logix text. The writer itself is asked, with the rung alone
+// in a POU of the declarations it names. One nautilus would not compile is
+// refused too.
+func (rt *routine) pulseBack(bodies [][]string, want string) *refusal {
+	if len(bodies) != 1 {
+		return refuse("ONS", "%s", rungsONS)
+	}
+	body := strings.Join(bodies[0], " ")
+	marks, pulses := rt.markers(bodies[0])
+	set := rt.im.librarySet()
+	one, libs := set.alone(rt.p, outRung{Name: "r0", Body: body, Comment: marks})
+	for _, d := range pulses {
+		one.declare(d)
+	}
+	block := ""
+	if one.kind == "FUNCTION_BLOCK" {
+		block = one.name
+	}
+	got, err := writer.RungTexts(string(one.source("")), block, rt.sc.promoted, rt.programTags(want), sourcesOf(libs)...)
+	if err != nil {
+		return refuse("ONS", "a one-shot mid-rung on a rung the Logix writer refuses once it is ladder (%v)", err)
+	}
+	if !slices.Contains(got, strings.TrimSpace(want)) {
+		return refuse("ONS", "a one-shot mid-rung on a rung the Logix writer would spell another way than the controller has it")
+	}
+	err = set.compiles(string(one.source("")), libs)
+	if one.rungs = nil; err != nil && set.compiles(string(one.source("")), libs) == nil { // the rung's own, no library's
+		return refuse("ONS", "a one-shot mid-rung on a rung nautilus does not run as ladder yet (%s)", compilerSays(err))
+	}
+	return nil
+}
+
+// programTags is the split program's own tags that the rung text names, by
+// the names the project has for them, <Program>_<Tag>: the writer gives them
+// their own back.
+func (rt *routine) programTags(text string) map[string]writer.ProgramTag {
+	refs, err := l5x.RungOperands(text)
+	if rt.sc.promoted == "" || err != nil {
+		return nil
+	}
+	own := map[string]writer.ProgramTag{}
+	for _, base := range refs.Tags {
+		if f := rt.sc.lookup(base); f != nil && f.tag != nil && f.tag.Scope != "" {
+			own[strings.ToLower(f.name)] = writer.ProgramTag{Program: rt.sc.promoted, Name: f.tag.Name}
+		}
+	}
+	return own
+}
+
+// srcPosRe and pouPosRe are an error's place in the source compiles made
+// up: at its head, or after the name of the block it is in
+// (FUNCTION_BLOCK Pulser: line 9: …).
+var (
+	srcPosRe = regexp.MustCompile(`^(?:[a-z]+: )?line \d+(?: col \d+)?: `)
+	pouPosRe = regexp.MustCompile(`(\S): line \d+(?: col \d+)?: `)
+)
+
+// compiles is why nautilus would not run the ladder source src beside the
+// library files it needs, nil when it would. naut check passes the rung
+// as Logix text, and would fail it as ladder that does not compile. Only
+// what a library declares counts: what is wrong in a block's body is the
+// block's own.
+func (s *librarySet) compiles(src string, libs []*library) error {
+	text, err := ladderST(src, sourcesOf(libs))
+	if err != nil {
+		return err
+	}
+	ast, err := st.Parse(text + "\n")
+	if err != nil {
+		return err
+	}
+	own := ast.FBDecls // a block's own file is a library too
+	if slices.Contains(namesIn(text), "tonr") {
+		libs = append(slices.Clone(libs), tonrLib)
+	}
+	for _, l := range libs {
+		d, err := s.declares(l)
+		if err != nil {
+			return libraryError{err}
+		}
+		ast.TypeDecls = append(ast.TypeDecls, d.TypeDecls...)
+		for _, fb := range d.FBDecls {
+			if slices.ContainsFunc(own, func(o *st.FunctionBlockDecl) bool { return strings.EqualFold(o.Name, fb.Name) }) {
+				continue
+			}
+			ast.FBDecls = append(ast.FBDecls, &st.FunctionBlockDecl{Name: fb.Name, VarBlocks: fb.VarBlocks, Pos: fb.Pos})
+		}
+	}
+	_, err = st.Lower(ast)
+	return err
+}
+
+// tonrLib is what the logix dialect's TONR declares (internal/dialect, which
+// this package does not import): no library file of the project has it.
+var tonrLib = &library{src: `FUNCTION_BLOCK TONR
+VAR_INPUT
+    IN    : BOOL;
+    PT    : TIME;
+    Reset : BOOL;
+END_VAR
+VAR_OUTPUT
+    Q  : BOOL;
+    ET : TIME;
+END_VAR
+END_FUNCTION_BLOCK
+`}
+
+// libraryError is a library file that does not parse: nothing can be said of
+// the source that needs it.
+type libraryError struct{ error }
+
+// declares is what library l declares, read once and kept.
+func (s *librarySet) declares(l *library) (*st.Program, error) {
+	if l == tonrLib {
+		return st.Parse(l.src) // shared by every import: nothing is kept in it
+	}
+	if l.decls == nil && l.err == nil {
+		s.proj.libTexts++
+		l.decls, l.err = st.Parse(netBodyRe.ReplaceAllString(fbcatalog.StripComments(l.src), ""))
+	}
+	return l.decls, l.err
+}
+
+// netBodyRe is a ladder or function block diagram body in a source with no
+// comments.
+var netBodyRe = regexp.MustCompile(`(?ims)^[ \t]*(?:LD|FBD)[ \t]*$.*?^[ \t]*END_(?:LD|FBD)[ \t]*$`)
+
+// alone is a POU of p's with the given rungs alone, the declarations they
+// name, and the libraries those need.
+func (s *librarySet) alone(p *pou, rungs ...outRung) (*pou, []*library) {
+	one := &pou{kind: p.kind, name: p.name, rungs: rungs}
+	uses, marks := "", ""
+	for _, r := range rungs {
+		uses += " " + r.Body
+		marks += " " + r.Comment
+	}
+	named := namesIn(uses + marks)
+	for _, d := range p.decls {
+		if _, ok := slices.BinarySearch(named, strings.ToLower(d.Name)); ok {
+			one.declare(*d)
+			uses += " " + d.Type // what the libraries it needs are found by
+		}
+	}
+	return one, s.named(namesIn(uses))
+}
+
+// ladderST is src as ST, for analysis only; a source with no ladder is
+// returned as it is.
+func ladderST(src string, libs []string) (string, error) {
+	if !ld.HasBlock(src) {
+		return src, nil
+	}
+	src, _ = ld.AnalysisSource(src)
+	netlist, err := ld.Transpile(src, libs...)
+	if err != nil {
+		return "", err
+	}
+	return fbd.TranspileLadder(netlist)
+}
+
+// namesNear is every name a routine of sc's program or Add-On Instruction
+// has or uses, lower-cased: a tag, but also a routine a JSR calls or a
+// label. A rung kept as Logix text goes on naming those, and the writer
+// refuses a one-shot's instance that such a rung names (namedBeside).
+func (im *importer) namesNear(sc *scope) map[string]bool {
+	owner, routines := sc.owner, []*l5x.Routine(nil)
+	if sc.routine != nil {
+		owner = sc.routine.Owner
+	}
+	if names, ok := im.near[owner]; ok {
+		return names
+	}
+	for _, p := range im.file.Controller.Programs {
+		if p.Name == owner {
+			routines = p.Routines
+		}
+	}
+	for _, a := range im.file.Controller.AOIs {
+		if "AOI:"+a.Name == owner {
+			routines = a.Routines
+		}
+	}
+	names := map[string]bool{}
+	for _, r := range routines {
+		names[strings.ToLower(r.Name)] = true
+		for _, n := range namesIn(im.textOf(r)) {
+			names[n] = true
+		}
+	}
+	if im.near == nil {
+		im.near = map[string]map[string]bool{}
+	}
+	im.near[owner] = names
+	return names
+}
+
+// pulseName is the instance of the one-shot on st: <st>_trig, with a number
+// when the name is taken. It is made from the storage bit, not the rung, so a
+// later import of the same program names it the same when rungs moved.
+func (rt *routine) pulseName(st string) string {
+	base := pragma.SanitizeIdent(st) + "_trig"
+	used := rt.im.namesNear(rt.sc)
+	taken := func(n string) bool {
+		k := strings.ToLower(n)
+		if used[k] || k == "r_trig" || k == "f_trig" {
+			return true
+		}
+		if rt.sc.routine != nil && rt.im.pulses[scopedTag{rt.sc.routine.Owner, k}] {
+			return true // another routine's file declares it
+		}
+		if rt.sc.lookup(n) != nil || rt.im.aois[k] != nil || strings.EqualFold(n, rt.p.name) ||
+			slices.ContainsFunc(rt.im.file.Controller.DataTypes, func(d *l5x.DataType) bool { return strings.EqualFold(l5x.Ident(d.Name), n) }) {
+			return true
+		}
+		for d := range rt.p.declIdx {
+			if _, name, _ := strings.Cut(d, ":"); name == k {
+				return true
+			}
+		}
+		if rt.sc.promoted != "" {
+			// the program's other tags, by the names the project gives them
+			for _, t := range rt.sc.local {
+				if rt.sc.promotes(t) && strings.EqualFold(l5x.Ident(rt.sc.promoted)+"_"+l5x.Ident(t.Name), n) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	name := base
+	for k := 2; taken(name); k++ {
+		name = fmt.Sprintf("%s%d", base, k)
+	}
+	return name
+}
 
 // carryONS names the storage bit of an ONS the rung lowers to an edge (+x
 // for XIC(x)ONS(st), -x for XIO(x)ONS(st)) or to the edge coil ( P y ) for
@@ -434,6 +786,13 @@ func (rt *routine) carryONS(ons *l5x.Instr, kind, edge string, names ...string) 
 			carried = false
 			break
 		}
+	}
+	if !carried {
+		elem := kind + edge
+		if kind == "P" {
+			elem = "( P " + edge + " )"
+		}
+		rt.noteEdgePart(elem, "ONS", ons.Args[0], append([]string{edge}, names...)...)
 	}
 	for _, e := range rt.onsEdges {
 		if strings.EqualFold(e.edge, edge) && e.kind != kind && (carried || e.carried) {
@@ -467,8 +826,206 @@ type onsEdge struct {
 const onsKinds = "one-shots of two kinds on one tag (XIC and XIO, or an edge and an edge coil): their storage bits would be matched to their edges by order alone, and a reorder of the legs would swap them"
 
 // onsIn reports whether a lowered rung body holds the edge an ONS became:
-// +edge, -edge or ( P edge ), alone or in a branch.
+// +edge, -edge or ( P edge ), alone or in a branch, or the block
+// edge:R_TRIG().
 func onsIn(body []string, edge string) bool {
-	re := regexp.MustCompile(`(?:^|[\s\[|])(?:[+-]` + regexp.QuoteMeta(edge) + `|\( P ` + regexp.QuoteMeta(edge) + ` \))(?:$|[\s\]|])`)
+	re := regexp.MustCompile(`(?:^|[\s\[|])(?:[+-]` + regexp.QuoteMeta(edge) + `|\( P ` + regexp.QuoteMeta(edge) + ` \)|` + regexp.QuoteMeta(edge) + `:R_TRIG\(\))(?:$|[\s\]|])`)
 	return slices.ContainsFunc(body, re.MatchString)
+}
+
+// edgePart is the rung part of st, a storage bit the writer names for an
+// edge on x (pragma.EdgeRungOf). The writer names it from the nautilus
+// spelling of x, so that one is tried first: a promoted tag (Main_y) holds
+// the export's spelling (y) at its end.
+func (rt *routine) edgePart(instr, st, x string) (string, bool) {
+	if n, err := rt.ref(x, ""); err == nil {
+		if part, ok := pragma.EdgeRungOf(instr, st, n); ok {
+			return part, true
+		}
+	}
+	return pragma.EdgeRungOf(instr, st, x)
+}
+
+// noteEdgePart records the rung part of the storage bit st of the edge
+// elem, the writer's for an edge on one of refs.
+func (rt *routine) noteEdgePart(elem, instr, st string, refs ...string) {
+	for _, x := range refs {
+		if part, ok := rt.edgePart(instr, st, x); ok {
+			if rt.edgeParts == nil {
+				rt.edgeParts = map[string]string{}
+			}
+			rt.edgeParts[elem] = part
+			return
+		}
+	}
+}
+
+// noteHelperPart records part as the rung part of the edge elem, a
+// writer's edge helper the pre-pass folded.
+func (rt *routine) noteHelperPart(elem, part string) {
+	if rt.edgeParts == nil {
+		rt.edgeParts = map[string]string{}
+	}
+	rt.edgeParts[elem] = part
+}
+
+// edgeMarker is the header text naming the rung part of the storage bits
+// of the edges in body, when the export's names have one part and it is
+// not the rung's own name: the writer then names them as the export does.
+// Two parts on one rung have no marker, and their names change.
+func (rt *routine) edgeMarker(body []string, rung string) string {
+	part := ""
+	for elem, p := range rt.edgeParts {
+		re := regexp.MustCompile(`(?:^|[\s\[|])` + regexp.QuoteMeta(elem) + `(?:$|[\s\]|])`)
+		if !slices.ContainsFunc(body, re.MatchString) {
+			continue
+		}
+		if part != "" && !strings.EqualFold(part, p) {
+			return ""
+		}
+		part = p
+		// one Logix edge lowered into two split rungs: the first takes
+		// its name, the second is named after itself, as before
+		delete(rt.edgeParts, elem)
+	}
+	if part == "" || strings.EqualFold(pragma.SanitizeIdent(part), pragma.SanitizeIdent(rung)) {
+		return ""
+	}
+	return pragma.EdgeRungMarker(part)
+}
+
+// enMarker is the header text naming the rung part of the en_ helpers of
+// the calls in body, when the export's names have one part and it is not
+// the rung's own name: the writer then names them as the export does. A
+// rung has one at most: only its first call folds a helper.
+func (rt *routine) enMarker(body []string, rung string) string {
+	part := ""
+	for call, p := range rt.enParts {
+		if slices.ContainsFunc(body, func(b string) bool { return strings.Contains(b, call) }) {
+			part = p
+		}
+	}
+	if part == "" || strings.EqualFold(pragma.SanitizeIdent(part), pragma.SanitizeIdent(rung)) {
+		return ""
+	}
+	return pragma.EnRungMarker(part)
+}
+
+// dropClashingEdgeRungs takes the edge-rung marker off a rung of the
+// routine (its rungs from first on) whose edge bits, named after the rung
+// the marker names, would be named as another rung's are: the writer would
+// refuse the routine. An export can name two edges that way (rt_r3_x_2 on
+// rung 3, the one edge there, and rt_r3_x on rung 6), and the writer names
+// a rung's lone edge on x rt_<rung>_x. Without its marker the rung's bits
+// are named after the rung itself, and so change name, as before markers.
+func (rt *routine) dropClashingEdgeRungs(first int) {
+	for again := true; again; {
+		again = false
+		owner := map[string]int{}
+	rungs:
+		for k := first; k < len(rt.p.rungs); k++ {
+			o := rt.p.rungs[k]
+			if o.Skipped != "" {
+				continue
+			}
+			part := pragma.EdgeRung(o.Comment)
+			if part == "" {
+				part = o.Name
+			}
+			for _, b := range edgeBits(o.Body, part, o.Comment) {
+				j, ok := owner[b]
+				if !ok {
+					owner[b] = k
+					continue
+				}
+				if j == k {
+					continue
+				}
+				// the later rung gives its marker up first: the earlier
+				// keeps the export's names
+				for _, m := range []int{k, j} {
+					if c := rt.p.rungs[m].Comment; pragma.EdgeRung(c) != "" {
+						rt.p.rungs[m].Comment = stripEdgeRung(c)
+						again = true
+						break rungs
+					}
+				}
+			}
+		}
+	}
+}
+
+// stripEdgeRung is a header comment without its edge-rung marker.
+func stripEdgeRung(comment string) string {
+	m := pragma.EdgeRungMarker(pragma.EdgeRung(comment))
+	i := strings.Index(comment, m)
+	if i < 0 {
+		return comment
+	}
+	return strings.TrimSpace(strings.TrimSpace(comment[:i]) + " " + strings.TrimSpace(comment[i+len(m):]))
+}
+
+// edgeBits is the storage bits, and the output bits, the Logix writer may
+// generate for the edges of a rung body (+x, -x, ( P x ), ( N x )) named
+// after the rung part, lower case: rt_<part>_x, a repeat on one rung with
+// _2, _3, and each one's _Q. An edge whose storage the header comment
+// carries is left out: one per @logix ONS x=st (the writer takes each once,
+// and refuses one left over), and an edge coil ( P q ) ( st ) whose st an
+// @logix OSR (OSF for ( N q )) names. It may list more than the writer
+// makes (a head ONS's _Q), never fewer.
+func edgeBits(body, part, comment string) []string {
+	ons := map[string]int{}
+	pairs := map[string]bool{}
+	for _, sh := range pragma.OneShots(comment) {
+		if sh.Instr == "ONS" {
+			ons[strings.ToLower(sh.Edge)]++
+		} else {
+			pairs[sh.Instr+" "+strings.ToLower(sh.Storage)] = true
+		}
+	}
+	carried := func(ref string) bool {
+		if k := strings.ToLower(ref); ons[k] > 0 {
+			ons[k]--
+			return true
+		}
+		return false
+	}
+	f := strings.Fields(body)
+	seen := map[string]int{}
+	var out []string
+	add := func(kind, ref string) {
+		base := strings.ToLower(kind + "_" + pragma.SanitizeIdent(part) + "_" + pragma.SanitizeIdent(ref))
+		st := base
+		if n := seen[base]; n > 0 {
+			st = fmt.Sprintf("%s_%d", base, n+1)
+		}
+		seen[base]++
+		out = append(out, st, st+"_q")
+	}
+	for i, tok := range f {
+		switch {
+		case len(tok) > 1 && (tok[0] == '+' || tok[0] == '-') && (tok[1] == '_' || unicode.IsLetter(rune(tok[1]))):
+			if carried(tok[1:]) {
+				continue
+			}
+			kind := "rt"
+			if tok[0] == '-' {
+				kind = "ft"
+			}
+			add(kind, tok[1:])
+		case tok == "(" && i+3 < len(f) && (f[i+1] == "P" || f[i+1] == "N") && f[i+3] == ")":
+			instr, kind := "OSR", "rt"
+			if f[i+1] == "N" {
+				instr, kind = "OSF", "ft"
+			}
+			if i+6 < len(f) && f[i+4] == "(" && f[i+6] == ")" && pairs[instr+" "+strings.ToLower(f[i+5])] {
+				continue
+			}
+			if f[i+1] == "P" && carried(f[i+2]) {
+				continue
+			}
+			add(kind, f[i+2])
+		}
+	}
+	return out
 }

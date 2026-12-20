@@ -48,6 +48,9 @@ func TestLogixProgramsProblems(t *testing.T) {
 		"file twice": {func(l *LogixTarget, _ *[]TaskConfig) {
 			l.Programs = append(l.Programs, LogixProgram{Name: "Q", Main: "Z", Routines: []LogixRoutine{{Name: "Z", File: "P_A.ld"}}})
 		}, "also a routine of program P"},
+		"protected, and a file too": {func(l *LogixTarget, _ *[]TaskConfig) { l.Programs[0].Protected = []string{"B"} }, "source-protected (protected:) and has a file too"},
+		"protected twice":           {func(l *LogixTarget, _ *[]TaskConfig) { l.Programs[0].Protected = []string{"Hid", "hid"} }, "protected: routine hid is listed twice"},
+		"protected with no name":    {func(l *LogixTarget, _ *[]TaskConfig) { l.Programs[0].Protected = []string{""} }, "protected: a routine has no name"},
 		"programs out of order": {func(l *LogixTarget, ts *[]TaskConfig) {
 			l.Programs = append([]LogixProgram{{Name: "Q", Main: "Z", Routines: []LogixRoutine{{Name: "Z", File: "Q_Z.ld"}}}}, l.Programs...)
 			*ts = append(*ts, TaskConfig{Program: "Q_Z.ld", Scan: ms})
@@ -83,15 +86,60 @@ func TestLogixProgramTagMarks(t *testing.T) {
 		{tag("Line_Shared", "Other"), "not a program of target.logix.programs"},
 		{tag("Shared", "Line"), "is named Line_<Tag>"},
 		{tag("Line_", "Line"), "is named Line_<Tag>"},
+		{tag("Line_Shared", "Lin"), "not a program"},
 	} {
 		probs := strings.Join(l.ProgramProblems(tasks, []TagConfig{c.tg}), "\n")
 		if !strings.Contains(probs, c.wants) {
 			t.Errorf("%s: want %q, got %q", c.tg.Name, c.wants, probs)
 		}
 	}
+	// One tag twice is the manifest's own problem, not two names of one.
+	if probs := l.ProgramProblems(tasks, []TagConfig{{Name: "Run"}, {Name: "run"}}); len(probs) != 0 {
+		t.Errorf("a tag listed twice is reported as two names: %v", probs)
+	}
 	// Without a record, a mark has nothing to name.
 	var none *LogixTarget
 	if probs := none.ProgramProblems(tasks, []TagConfig{tag("Line_Shared", "Line")}); len(probs) != 1 {
 		t.Errorf("a mark with no record should be one problem, got %v", probs)
+	}
+}
+
+// A program's tag is named as the controller has it: the program's own name
+// may be a keyword too, and the import then writes it Retain_.
+func TestProgramTagName(t *testing.T) {
+	for _, c := range []struct{ name, program, want string }{
+		{"Line_Speed", "Line", "Speed"},
+		{"line_Speed", "Line", "Speed"},
+		{"Line_retain_", "Line", "retain"},
+		{"Line__spare", "Line", "_spare"},
+		{"Line_mod_", "Line", "mod_"},
+		{"Retain__Speed", "Retain", "Speed"},
+		{"Retain__Type_", "Retain", "Type"},
+		{"Retain_Speed", "Retain", "Speed"},
+		{"Speed", "Line", ""},
+		{"Line_", "Line", ""},
+	} {
+		got, ok := ProgramTagName(c.name, c.program)
+		if got != c.want || ok != (c.want != "") {
+			t.Errorf("ProgramTagName(%s, %s) = %q, %v, want %q", c.name, c.program, got, ok, c.want)
+		}
+	}
+}
+
+// A source-protected routine has no file, so the main routine may be one:
+// the program is then the files of its others, and the writer keeps the
+// controller's main as it is.
+func TestLogixProgramsProtectedMain(t *testing.T) {
+	ms := Duration(10 * time.Millisecond)
+	l := &LogixTarget{Task: "MainTask", Programs: []LogixProgram{{
+		Name: "P", Main: "Hid", Protected: []string{"hid"},
+		Routines: []LogixRoutine{{Name: "A", File: "P_A.ld"}},
+	}}}
+	if probs := l.ProgramProblems([]TaskConfig{{Program: "P_A.ld", Scan: ms}}, nil); len(probs) != 0 {
+		t.Errorf("a protected main routine has problems: %v", probs)
+	}
+	l.Programs[0].Protected = nil
+	if probs := strings.Join(l.ProgramProblems([]TaskConfig{{Program: "P_A.ld", Scan: ms}}, nil), "\n"); !strings.Contains(probs, "is none of its routines") {
+		t.Errorf("with nothing protected a main that is no routine is a problem: %s", probs)
 	}
 }

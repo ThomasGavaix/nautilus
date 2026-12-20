@@ -66,6 +66,9 @@ network cmd/naut/deploy.go command
 network cmd/naut/histcmd.go command
 network cmd/naut/hmi.go render
 network cmd/naut/iolinkparam.go command
+network cmd/naut/logixlive.go command
+network cmd/naut/logixmcp.go command
+network cmd/naut/logixrecord.go command
 network cmd/naut/logixserve.go command
 network cmd/naut/ooscmd.go command
 network cmd/naut/pairrun.go off

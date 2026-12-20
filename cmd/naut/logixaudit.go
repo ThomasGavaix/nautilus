@@ -17,8 +17,8 @@ import (
 )
 
 // A download confirmed by flags (`naut logix deploy --download --yes
-// --confirm NAME`, `naut logix download --project ... --yes --confirm
-// NAME`: what a script or a pipeline types) to a target whose manifest
+// --confirm NAME --plan TOKEN`, `naut logix download --project ... --yes
+// --confirm NAME`: what a script or a pipeline types) to a target whose manifest
 // allows it leaves an audit entry in the project's journal (#1784): the
 // CLI writes it itself, with or without a runtime around, in the same
 // format and chain `naut run` writes and `naut audit verify` walks.
@@ -440,10 +440,11 @@ func (a *downloadAudit) deployOutcome(rep *deploy.Report, err error) {
 	var ou *deploy.OutcomeUnknownError
 	var ks *deploy.KeyswitchError
 	var ss *deploy.StartStateError
+	var pr *deploy.PresetRecordError
 	switch {
 	case errors.As(err, &ou):
 		a.Outcome(audit.ResultUnknown, outcomeUnknown, map[string]any{"step": ou.Step, "reason": capText(err.Error(), 2000)})
-	case err != nil && (a.intent == "" || errors.As(err, &ks) || errors.As(err, &ss)):
+	case err != nil && (a.intent == "" || errors.As(err, &ks) || errors.As(err, &ss) || errors.As(err, &pr)):
 		// Before the intent nothing was sent; after it, only a refusal
 		// known to come before the write began (the keyswitch kept it in
 		// Run, the SDK refused a download in Run) is one.
@@ -505,9 +506,14 @@ func (a *downloadAudit) editOutcome(rep *deploy.Report, err error) {
 		return
 	}
 	var ou *deploy.OutcomeUnknownError
+	var pr *deploy.PresetRecordError
 	switch {
 	case errors.As(err, &ou):
 		a.Outcome(audit.ResultUnknown, outcomeUnknown, map[string]any{"step": ou.Step, "reason": capText(err.Error(), 2000)})
+	case errors.As(err, &pr):
+		// The project's preset record could not be cleared, right before
+		// the import: nothing was sent, though the intent was written.
+		a.Refused(err.Error())
 	case err != nil && a.intent == "":
 		a.fromEdit(rep)
 		a.Refused(err.Error())

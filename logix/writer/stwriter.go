@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/joyautomation/nautilus/lang/fbcatalog"
 	"github.com/joyautomation/nautilus/lang/ir"
 	"github.com/joyautomation/nautilus/lang/ld"
 	"github.com/joyautomation/nautilus/lang/st"
@@ -93,7 +95,7 @@ func WriteST(src string, opts Options) ([]byte, []Diag, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	lw.refuseCarried()
+	lw.refuseUnsendable()
 	if len(lw.diags) > 0 {
 		return nil, lw.diags, nil
 	}
@@ -173,9 +175,15 @@ func lowerST(src string, opts Options) (*lowered, error) {
 	for _, fn := range prog.FuncDecls {
 		lw.diag(ruleFunctionBlock, fn.Pos.Line, "", "FUNCTION %s: user functions are not in the Logix v1 subset; inline it", fn.Name)
 	}
+	cs := fbcatalog.NewCommentSrc(src)
 	for _, v := range append(m.Vars, implicit...) {
+		lw.declName, lw.declDesc = "", ""
+		if v.Line > 0 && v.Line <= cs.Lines() && !slices.Contains(implicit, v) {
+			lw.declName, lw.declDesc = strings.ToLower(v.Name), lw.declDescription(cs, m.Vars, v)
+		}
 		lw.declare(v)
 	}
+	lw.declName, lw.declDesc = "", ""
 	lw.declareUnnamed()
 	lw.declareCarriedMessages()
 	lw.checkControllerScoped()
@@ -183,32 +191,13 @@ func lowerST(src string, opts Options) (*lowered, error) {
 	lw.checkConstantWritesST(prog)
 	w := &stWriter{lw: lw, src: newSTSource(src, prog)}
 	w.block(prog.Statements, 0)
-	lw.stLines = w.lines
+	lw.stLines = w.finishSource(prog.Name, src)
 	lw.stTree = w.tree
 	lw.stSrc = w.src
-	if x := w.src; x != nil {
-		// Whole body, statement by statement, or the tree's own text: the
-		// first whose finished lines read as the tree's tokens (stcheck.go).
-		if x.all {
-			if body := x.wholeBody(); stCheckSame(body, w.tree) {
-				lw.stLines = body
-			} else {
-				x.all = false
-			}
-		}
-		if !x.all {
-			for _, c := range x.tail {
-				lw.stLines = append(lw.stLines, x.commentLines(c, 0)...)
-			}
-			if !stCheckSame(lw.stLines, w.tree) {
-				lw.stLines = w.tree
-				w.lw.warnSTSource(prog.Name, 1+strings.Count(src[:x.b0], "\n"), len(x.coms) > 0, src)
-			}
-		}
-	}
 	lw.checkCarriedMessages()
 	lw.programTagsBack()
 	lw.side()
+	lw.namesForLogix()
 	return lw, nil
 }
 
@@ -375,6 +364,32 @@ func (w *stWriter) emitf(depth int, format string, a ...any) {
 	line := strings.Repeat("  ", depth) + fmt.Sprintf(format, a...)
 	w.lines = append(w.lines, line)
 	w.tree = append(w.tree, line)
+}
+
+// finishSource is the routine's finished lines: the whole body as written,
+// statement by statement, or the tree's own text: the first whose lines
+// read as the tree's tokens (stcheck.go). The last is warned of when the
+// source had comments.
+func (w *stWriter) finishSource(name, src string) []string {
+	lines := w.lines
+	x := w.src
+	if x == nil {
+		return lines
+	}
+	if x.all {
+		if body := x.wholeBody(); stCheckSame(body, w.tree) {
+			return body
+		}
+		x.all = false
+	}
+	for _, c := range x.tail {
+		lines = append(lines, x.commentLines(c, 0)...)
+	}
+	if !stCheckSame(lines, w.tree) {
+		lines = w.tree
+		w.lw.warnSTSource(name, 1+strings.Count(src[:x.b0], "\n"), len(x.coms) > 0, src)
+	}
+	return lines
 }
 
 func (w *stWriter) diag(rule string, line int, format string, a ...any) {
@@ -575,6 +590,10 @@ func (w *stWriter) call(c *st.CallExpr, depth int) {
 	if typ == localTimeType {
 		if len(c.Args) > 0 || len(c.NamedArgs) > 0 {
 			w.diag(ruleFBPin, w.line, "%s: LOCAL_TIME takes no inputs", c.Name)
+			return
+		}
+		if len(c.OutputBindings) > 0 {
+			w.diag(ruleFBPin, w.line, "%s: LOCAL_TIME's output binding %s => is not copied in an ST routine; assign it after the call (target := %s.%s;)", c.Name, c.OutputBindings[0].Name, c.Name, c.OutputBindings[0].Name)
 			return
 		}
 		w.lw.clockUsed[strings.ToLower(c.Name)] = true

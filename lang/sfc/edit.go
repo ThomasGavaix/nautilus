@@ -1516,12 +1516,15 @@ func opDeleteVar(lines []string, m *Model, op EditOp) ([]TextEdit, error) {
 		if v.Line < 1 || v.Line > len(lines) {
 			break
 		}
-		col, end, whole, ok := hdrvars.DeleteSpan(lines[v.Line-1], v.Name)
+		col, end, whole, ok, why := hdrvars.DeleteSpanIn(lines, v.Line, v.Name)
 		if !ok {
+			if why != "" {
+				return nil, fmt.Errorf("sfc edit: %s", why)
+			}
 			return nil, fmt.Errorf("sfc edit: can't locate the declaration of %q", name)
 		}
 		if whole {
-			return []TextEdit{{Line: v.Line, Col: 1, EndLine: v.Line + 1, EndCol: 1}}, nil
+			return []TextEdit{{Line: v.Line, Col: 1, EndLine: hdrvars.CommentEndLine(lines, v.Line) + 1, EndCol: 1}}, nil
 		}
 		return []TextEdit{{Line: v.Line, Col: col, EndLine: v.Line, EndCol: end}}, nil
 	}

@@ -7,6 +7,15 @@ here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.
 
 ### Added
 
+- **A timer or counter block in a ladder shows its live values.** TON, TOF, RTO, CTU,
+  CTD and the rest draw a line of their own under the arguments: `1200 / 5000 ms` for a
+  timer, `3 / 10` for a counter, with `· DN` once it is done. On a Logix controller it
+  reads ACC and PRE; on a nautilus program ET/PT and CV/PV. The line is reserved
+  whether the diagram is live or not, so the box never changes size. On a Logix rung
+  the green wire after the block is the rung condition, as on the controller (not
+  `.DN`, which a Logix timer's output is not); a block whose tag the server does not
+  serve looks as it did.
+
 - **Push Online Edit to Logix Controller** works in a project with several Logix
   routines (`target.logix.programs`), from a ladder, an ST or an FBD routine, in the
   text and the diagram editor. It first shows the plan: the routine that would go,
@@ -19,9 +28,27 @@ here. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.
   in place of the blank: a tag, an alias, or a member whose type says None. It replaces
   only a blank, only while live, and an older `naut` leaves the blank. The Logix FBD view
   does the same for a variable chip.
+- `nautilus.yaml` completes and validates a `docs:` key (company, customer, number,
+  revision, date, title, `intro:`, and the same per document under `io:`, `spec:` and
+  `fat:`), the header and introduction `naut docs` prints.
+- `nautilus.yaml` completes and validates `target.logix.definitions` (the data types and
+  Add-On Instructions no program uses, which `naut logix import` keeps as the controller
+  has them) and `target.logix.definitions.tags` (tag data the program files cannot state).
+- `nautilus.yaml` completes and validates `logix/tag-not-written` in `check: disable:`, the
+  warning for a tag that no program names and that cannot be written to the controller.
+
+### Changed
+
+- The help text in `nautilus.yaml` on downloads confirmed by flags shows the plan token
+  they now need: `naut logix deploy --download --yes --confirm NAME --plan TOKEN`.
+  `naut logix download` of an ACD needs one too.
+  Download Project to Logix Controller in the editor is unchanged.
 
 ### Fixed
 
+- A Logix routine's view and text show the live value of a member whose name is an IEC
+  keyword (`Motor.retain`), in a program and in an Add-On Instruction's instance. They
+  were blank.
 - Connect to Controller in an untrusted workspace writes nothing, says why, and offers
   Manage Workspace Trust. It used to save a workspace value that VS Code ignores there.
 - The status bar no longer says "program differs" for every Logix project that has

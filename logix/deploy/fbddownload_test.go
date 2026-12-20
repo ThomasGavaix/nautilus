@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/joyautomation/nautilus/lang/l5x"
+	"github.com/joyautomation/nautilus/logix/diff"
 	"github.com/joyautomation/nautilus/logix/logixd"
 	"github.com/joyautomation/nautilus/logix/writer"
 )
@@ -22,7 +23,9 @@ import (
 // a project, as measured on Echo (2026-12-06): the routine is replaced
 // (or added), and every tag the partial names as context is replaced by
 // the partial's, its data included; a tag without data in the partial
-// starts at zero.
+// starts at zero. An alias that reaches such a tag, in any program, loses the
+// comments it has of its own, unless it comes behind it in the partial
+// (measured 2026-12-20, loseAliasComments).
 func fbdOverwriteDoc(t *testing.T, doc, partial []byte) []byte {
 	t.Helper()
 	p, d := string(partial), string(doc)
@@ -44,6 +47,24 @@ func fbdOverwriteDoc(t *testing.T, doc, partial []byte) []byte {
 	if m := block.FindStringSubmatch(p[progAt:]); m != nil {
 		progTags = tagRe.FindAllString(m[1], -1)
 	}
+	for _, tg := range ctlTags {
+		d = loseAliasComments(d, "", tagRe.FindStringSubmatch(tg)[1])
+	}
+	for _, tg := range progTags {
+		d = loseAliasComments(d, prog, tagRe.FindStringSubmatch(tg)[1])
+	}
+	for i, tg := range ctlTags { // ahead of what it names: lost all the same
+		for _, later := range ctlTags[i+1:] {
+			ctlTags[i] = loseOwnComments(d, "", tg, "", tagRe.FindStringSubmatch(later)[1])
+			tg = ctlTags[i]
+		}
+	}
+	for i, tg := range progTags {
+		for _, later := range progTags[i+1:] {
+			progTags[i] = loseOwnComments(d, prog, tg, prog, tagRe.FindStringSubmatch(later)[1])
+			tg = progTags[i]
+		}
+	}
 	upsert := func(region string, tags []string) string {
 		loc := block.FindStringSubmatchIndex(region)
 		if loc == nil {
@@ -59,7 +80,7 @@ func fbdOverwriteDoc(t *testing.T, doc, partial []byte) []byte {
 			if one.MatchString(inner) {
 				inner = one.ReplaceAllLiteralString(inner, tg)
 			} else {
-				inner += tg + "\n"
+				inner += logixOwn(tg, name) + "\n"
 			}
 		}
 		return region[:loc[2]] + inner + region[loc[3]:]
@@ -193,11 +214,17 @@ func TestFBDDownloadKeepsValuesAndChangesTheStatedSetting(t *testing.T) {
 // one (#1758): refused, nothing written, unless target.logix.downloads
 // allows it; allowed, the loud line goes out just before the download.
 func TestFBDDownloadConfirmedByFlags(t *testing.T) {
-	for _, by := range []FlagDownloads{ByFlagsRefused, ByFlagsAllowed} {
+	_, pc := newFakeAgent(t, fbdLive(t, fbdSrc))
+	token := plannedToken(t, fbdPT2to5, Options{Client: pc, Target: fbdTarget()})
+	for _, tc := range []struct {
+		by    FlagDownloads
+		token string
+	}{{ByFlagsRefused, token}, {ByFlagsAllowed, ""}, {ByFlagsAllowed, token}} {
+		by := tc.by
 		f, c := newFakeAgent(t, fbdLive(t, fbdSrc))
 		f.fbdOverwrite = true
 		var lines []string
-		rep, err := Run(context.Background(), fbdPT2to5, Options{Client: c, Target: fbdTarget(), Mode: Download, ProgramMode: true, Confirm: "Plant", ByFlags: by,
+		rep, err := Run(context.Background(), fbdPT2to5, Options{Client: c, Target: fbdTarget(), Mode: Download, ProgramMode: true, Confirm: "Plant", ByFlags: by, Plan: tc.token,
 			Log: func(format string, a ...any) { lines = append(lines, fmt.Sprintf(format, a...)) }})
 		all := strings.Join(lines, "\n")
 		loud := strings.Contains(all, "DOWNLOAD CONFIRMED BY FLAGS of Plant at ")
@@ -208,6 +235,12 @@ func TestFBDDownloadConfirmedByFlags(t *testing.T) {
 				t.Errorf("refused: err %v, loud %v, writes %v", err, loud, writes(f))
 			}
 		case ByFlagsAllowed:
+			if tc.token == "" {
+				if !errors.As(err, new(*PlanFirstError)) || loud || len(writes(f)) > 0 {
+					t.Errorf("no plan: err %v, loud %v, writes %v", err, loud, writes(f))
+				}
+				continue
+			}
 			if err != nil || !rep.Verified || !loud {
 				t.Errorf("allowed: err %v, loud %v\n%s", err, loud, all)
 			}
@@ -284,6 +317,7 @@ func TestFBDDownloadRefusalsByName(t *testing.T) {
 		{"no comm path", fbdSrc, nil, func(o *Options) { o.Target.CommPath = "" }, "needs target.logix.comm-path"},
 		{"empty controller", fbdSrc, []byte{}, nil, "holds no project"},
 		{"unmeasured new tag", strings.Replace(fbdSrc, "Dly : TON := (PT := T#2S);", "Dly : TON := (PT := T#2S);\n    Cnt : DINT := 5;", 1) + "", nil, nil, "new tag Line.Cnt (DINT)"},
+		{"an alias on the controller", fbdSrc, regexp.MustCompile(`(?s)<Tag Name="Start".*?</Tag>`).ReplaceAll(fbdLive(t, fbdSrc), []byte(`<Tag Name="Start" TagType="Alias" Radix="Decimal" AliasFor="Stop" ExternalAccess="Read/Write"/>`)), nil, "tag Start is an alias (alias of Stop) on the controller; an FBD routine names only base tags"},
 		{"a bit setting", strings.Replace(fbdSrc, "Line_Run := Dly.Q", "Line_Run := AND(Dly.Q, TRUE)", 1), fbdLive(t, strings.Replace(fbdSrc, "Line_Run := Dly.Q", "Line_Run := AND(Dly.Q, FALSE)", 1)), nil, "where FBD_BOOLEAN_AND's In2 sits"},
 	}
 	for _, tc := range cases {
@@ -592,8 +626,8 @@ func TestPatchL5K(t *testing.T) {
 	if err != nil || string(got) != "<![CDATA[[3,11,5000,350954773,0]]]>" {
 		t.Errorf("DINT: %s %v", got, err)
 	}
-	if l5kReal(1e-45) != "1.00000000e-045" || l5kReal(0) != "0.00000000e+000" {
-		t.Errorf("l5kReal: %s %s", l5kReal(1e-45), l5kReal(0))
+	if diff.L5KReal(1e-45) != "1.00000000e-045" || diff.L5KReal(0) != "0.00000000e+000" {
+		t.Errorf("l5kReal: %s %s", diff.L5KReal(1e-45), diff.L5KReal(0))
 	}
 }
 

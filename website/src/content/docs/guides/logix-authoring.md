@@ -90,7 +90,8 @@ manifest. A tag no program names is not written, unless `target.logix`
 sets `all-tags: true` (an imported project does): then every manifest
 tag with a type (its `type:`, or the one its `init:` implies) is a
 controller tag, named or not, except one whose type the target does not
-carry (a `LINT`), which is left out. A string tag's value is written;
+carry (a `LINT`), which is left out, and the write names it
+(`logix/tag-not-written`). A string tag's value is written;
 one the tag cannot carry (longer than its type, not ASCII), or a
 structure tag whose string member has a value, is refused by name, named
 or not, never left out with its value lost. A manifest tag with no
@@ -122,9 +123,10 @@ below). SFC is not in the subset yet.
 |---|---|
 | contacts `X` `/X`, branches `[ a \| b ]` | `XIC` `XIO`, `[ , ]`, nesting kept |
 | coils `( X )` `( S X )` `( R X )`, at the right end, mid-rung or in a branch leg | `OTE` `OTL` `OTU`, where the coil sits |
-| edges `+X` `-X`, edge coils `( P X )` `( N X )` | `ONS` `OSF` with generated storage bits; an edge coil mid-rung or in a leg is `OSR` `OSF`, which pass the power on as the coil does |
+| edges `+X` `-X`, edge coils `( P X )` `( N X )` | `ONS` `OSF` with generated storage bits, `rt_<rung>_X` and `ft_<rung>_X`, named after the rung, or after the rung a header's `(* @logix edge-rung <rung> *)` names (an import writes it so the bits keep the export's names); an edge coil mid-rung or in a leg is `OSR` `OSF`, which pass the power on as the coil does. Likewise the enable helper bit of a block call behind a condition, `en_<rung>_<inst>`, is named after the rung, or after the rung a header's `(* @logix en-rung <rung> *)` names |
+| `a b inst:R_TRIG() …` with `(* @logix ONS inst=st *)` on the rung's header | `XIC(a)XIC(b)ONS(st)…`: a one-shot of the rung's whole condition, on the storage bit the header names. `inst` is nautilus's alone and has no tag on the controller |
 | compares `GT GE LT LE EQ NE` | the compare instructions; an expression operand becomes `CMP` |
-| `{ y := expr }` | `MOVE`, `ADD`, `SUB`, `MUL` or `DIV` for one operation on plain operands, `ABS` for `ABS(x)`, and `CPT` for anything else: `MOD`, unary `-`, `SQRT` (as `SQR`), `**` or `EXPT`, and nested expressions |
+| `{ y := expr }` | `MOVE`, `ADD`, `SUB`, `MUL` or `DIV` for one operation on plain operands, `ABS` for `ABS(x)`, and `CPT` for anything else: `MOD`, unary `-`, `SQRT` (as `SQR`), `**` or `EXPT`, and nested expressions. An imported box that was another instruction [says so](#the-instruction-a-box-was) |
 | `t:TON` `t:TOF`, `c:CTU` | ladder: `TON` `TOF` `CTU` on `TIMER` / `COUNTER` tags. ST: `TONR(t)` (with `t.Reset := NOT IN`, so it clears when `IN` drops, as a TON does), `TOFR(t)` and `CTUD(c)` on `FBD_TIMER` / `FBD_COUNTER` tags. Both: `t.Q`→`t.DN`, `t.ET`→`t.ACC`, `c.CV`→`c.ACC` |
 | `t:TONR` (with `dialect: logix`) | ladder: a `TON` with a `RES(t)` rung ahead of it; ST: `TONR(t);` on an `FBD_TIMER` |
 | `FIRST_SCAN()`, `/FIRST_SCAN()` | `XIC(S:FS)`, `XIO(S:FS)`; `S:FS` in ST |
@@ -137,7 +139,7 @@ below). SFC is not in the subset yet.
 | `t:TON(PT := TO_TIME(ms))`, `ms` a DINT | `MOVE(ms,t.PRE)` ahead of the timer's rung: a preset the logic computes, in milliseconds as `.PRE` is |
 | STRUCT types in a library | UDTs |
 | enumerations (`TYPE Mode : (Idle := 1, Run := 10);`) | `DINT` tags; a member (`Run`, `Mode#Run`) is its value, `10` — Logix has no enumerated type |
-| user FUNCTION_BLOCKs (ladder or ST) | Add-On Instructions; a parameter's declared initial value is its default. The blocks a block is built on, and the types only it uses, are written with it |
+| user FUNCTION_BLOCKs (ladder or ST) | Add-On Instructions; a parameter's declared initial value is its default, and an input a call leaves out keeps its value ([what a call passes](#what-a-call-of-a-block-passes)). The blocks a block is built on, and the types only it uses, are written with it |
 | an instance's initializer, `s : Scaler := (RawMax := 27648.0)` | the Add-On Instruction tag's data: every input and output, from the initializer, else the block's declared value, else zero. A download writes it and still keeps a running tag's values ([below](#what-a-download-does-with-tag-values)); an online edit never writes it over a tag the controller has |
 | a global instance, `VAR_EXTERNAL Mix1 : Scaler` (its `init:` in the manifest) | a controller-scoped Add-On Instruction tag with that data; a global `TON`, `TOF` or `CTU` is a controller-scoped timer or counter (a global timer's `init:` is `PT`, `ET`, `IN` and `Q`, written as its `PRE`, `ACC`, `EN` and `DN`, with `TT` = `IN` and not `Q`; whole milliseconds or a TIME literal, 0 to 2147483647. A download writes it; an online edit never touches values) |
 | ladder `rd:READ(ID := 'line2', VAR_1 := 'Remote', RD_1 := Local)`, `WRITE` likewise with `SD_1` | `MSG(rd)` on a `MESSAGE` tag of type CIP Data Table Read / Write, its path from the `cip` channel `line2` (`2, host[, 1, slot]`); `rd.NDR`/`DONE`→`rd.DN`, `rd.ERROR`→`rd.ER`, `rd.STATUS`→`rd.ERR`. Written back from an import and checked by round trip; not yet run on a controller |
@@ -150,9 +152,47 @@ an edge whose input is already TRUE at that moment does not fire on the
 first scan, where nautilus's edge (`+X`, `( P X )`, R_TRIG) does, as IEC
 61131-3 has it. After the first scan the two agree.
 
+An import writes `inst:R_TRIG()` for an `ONS` behind more than one contact,
+named from the storage bit (`Os1_trig`). It has the same first-scan
+difference: where the whole condition is already TRUE when the controller
+goes to Run, nautilus fires once and the controller does not. The rung is
+imported this way only when the writer gives it back exactly as the
+controller has it; otherwise it keeps its Logix text, and the import says why.
+
 The language features in that table are documented with the rest of the
 language: [the assignment element, bit access, arrays of instances and
 dialects](https://github.com/joyautomation/nautilus/blob/main/docs/functions.md).
+
+### What a call of a block passes
+
+A Logix call, in ladder or ST, has an operand for each Required input, each
+Required output and every InOut, in the order the block declares them, and
+none for any other parameter (measured on v38 builds). A `VAR_INPUT` is
+Required and a `VAR_OUTPUT` is not, unless `@logix required:`
+[says otherwise](#attributes-on-members-parameters-and-blocks-logix). So a
+ladder call
+
+- passes the instance's own parameter for a Required input it leaves out,
+  which keeps its value;
+- must name one tag for a Required output (`Total => n`): the call stores it.
+  Any other `=>` is a copy rung after the call. The controller skips the call
+  of a block whose `ENO` is marked `@logix enable-out: true` while the
+  condition ahead of it is false. The copy rung then leaves its target alone,
+  as nautilus does: it reads the call's own `EnableIn`,
+  `XIC(p1.EnableIn)MOVE(p1.Total,n)`, and a BOOL target holds itself,
+  `[XIC(p1.EnableIn) XIC(p1.Done) ,XIO(p1.EnableIn) XIC(d) ]OTE(d)`. An import
+  reads both back as the `=>`, unless the call's own rung reads the target
+  later. The copy rungs run after the whole rung, so a call with such an `=>`
+  cannot share its rung with a later call of the same instance or with a
+  `( RETURN )`. The same holds for any `=>` of a timer or counter.
+  `naut check --target logix` refuses both by name;
+- cannot bind an input that is not Required. `naut check --target logix`
+  refuses it by name. Set the input on a rung ahead of the call,
+  `{ m.N := 7 }`, or with a coil for a BOOL, `Go ( m.NB )`, or mark it
+  required;
+- needs a Required BOOL input (or none free) for the rung's power. Power that
+  would land on one that is not Required is refused too; bind that input to
+  itself, `NB := m.NB`, to leave it at its own value.
 
 ### Strings
 
@@ -249,7 +289,7 @@ message:
 | Rule | What it enforces |
 |---|---|
 | `logix/type` | the types in the table above; an AOI takes structures, arrays and another AOI's instance only as `VAR_IN_OUT` |
-| `logix/fb` | no `TP`, `CTD`, `CTUD`, `R_TRIG`/`F_TRIG` instances (IEC and Logix semantics differ) |
+| `logix/fb` | no `TP`, `CTD`, `CTUD`, `R_TRIG`/`F_TRIG` instances (IEC and Logix semantics differ), except an `R_TRIG` whose storage bit the rung's header names (`logix/ons-storage`) |
 | `logix/fb-pin` | timers bind `PT` (TONR also `Reset`), counters `PV` and `R`; the rung's power drives `IN`; in an ST call to a user block each input is a tag, a member or element of one, or a literal (`p(x := a / b)` does not build on Logix; compute it into a tag first) |
 | `logix/fb-no-output` | a rung must not end on a call of a user block with no `VAR_OUTPUT` (the Logix build wants an output instruction at the right rail); give the block a `VAR_OUTPUT`, which can stay unwired, or put a coil after the call |
 | `logix/verbatim-operands` | a rung kept as Logix text (`@logix verbatim`) names exactly its `operands`: the tags its text names are those, each a declared variable, and no rack point |
@@ -264,11 +304,11 @@ message:
 | `logix/array-init` | no array initializers |
 | `logix/init` | an initial value is a literal the tag can carry; an instance's initializer names the block's inputs and outputs, each with a literal of its type |
 | `logix/global-instance` | a global `READ`/`WRITE` instance: a message is a tag of the program that sends it |
-| `logix/name` | at most 40 characters, no consecutive or trailing underscores; a generated storage bit (`rt_<rung>_<tag>`) is never shared by two instructions |
+| `logix/name` | at most 40 characters, no consecutive or trailing underscores, judged on the name the controller gets: a program tag `Line_Speed` of program `Line` is `Speed` there, and `Retain_` is `Retain` ([names that are keywords](#names-that-are-iec-keywords)); no name made of a Logix operator or literal (`mod_`, `true_`) but a type's member, none of the 25 words Logix refuses for a tag, type, block, parameter or local (`if_`, `return_`, [names that are keywords](#names-that-are-iec-keywords)), no type or block called like one of Logix's own (`Int_`, `For_`, `Timer`), and no two tags that are one on the controller (`retain_` beside `retain`); a generated storage bit (`rt_<rung>_<tag>`) is never shared by two instructions |
 | `logix/fn` | function contacts are the compares |
 | `logix/operand` | a compare operand is a reference, a literal, or an expression `CMP` can spell |
 | `logix/coil-edge` | an edge coil at the rung's right end may share it with other coils (plain, set, reset, edge) behind a condition, but not with `( RETURN )` and not with a second coil there on its own tag; an edge coil with no condition ahead of it is refused beside other coils |
-| `logix/ons-storage` | a rung header's `@logix ONS x=st`, which an import writes for each one-shot (`ONS`), names the storage bit of an edge the writer writes as an `ONS`: `+x` or `-x` at the head of the rung or of a branch leg the rail feeds, or a lone `( P x )` at the rung's end. `st` is a `BOOL` (or a bit) that nothing else in the program or block names, nor, for a project tag, any other program file (`naut check` reads them all) or an alias, not even a contact or an index (`Tab[st's word]`), and no other one-shot uses. In a block, `st` is a `VAR` of the block, never a parameter a caller writes. Every edge on a tag that a marker names is of one kind (`+x`, `-x` or `( P x )`), whether a marker is left for it or not: only their order matches the markers to their edges |
+| `logix/ons-storage` | a rung header's `@logix ONS x=st`, which an import writes for each one-shot (`ONS`), names the storage bit of an edge the writer writes as an `ONS`: `+x` or `-x` at the head of the rung or of a branch leg the rail feeds, or a lone `( P x )` at the rung's end. With `@logix ONS inst=st` it is the storage bit of `inst:R_TRIG()`, a one-shot of the rung's whole condition: on the rung itself (not in a leg), no pin bound, behind a condition and ahead of an output, the only one-shot on the rung, no block of your own called behind it, and `inst` named nowhere else. `st` is a `BOOL` (or a bit) that nothing else in the program or block names, nor, for a project tag, any other program file (`naut check` reads them all) or an alias, not even a contact or an index (`Tab[st's word]`), and no other one-shot uses. In a block, `st` is a `VAR` of the block, never a parameter a caller writes. Every edge on a tag that a marker names is of one kind (`+x`, `-x` or `( P x )`), whether a marker is left for it or not: only their order matches the markers to their edges |
 | `logix/coil-position` | a coil mid-rung or in a branch leg is not ahead of an Add-On Instruction call, nor on a tag a helper rung names (an edge contact's one-shot, a counter reset, an output copy), which runs before or after the rung |
 | `logix/rail` | a rung, and every leg of a branch at its right end, ends in a coil, a block or an assignment: Logix builds no rung with a contact or a compare at the right rail |
 | `logix/member` | member access only into timers, counters, user blocks and STRUCTs |
@@ -291,6 +331,7 @@ program but not as nautilus runs it:
 | `logix/downloads-no-agent` | `downloads: allowed` with no `target.logix.agent`: a download confirmed by flags goes to whichever logixd `--agent` or `NAUTILUS_LOGIXD_URL` names (`naut check`) |
 | `logix/downloads-no-serial` | `downloads: allowed` with no `target.logix.serial`: any controller with the right name at that path takes the download (`naut check`) |
 | `logix/tag-data-unkept` | a tag whose value the import kept as its upload had it ([values the program files cannot state](#values-the-program-files-cannot-state)) changed in the project or in its type's source, so a download that writes its value starts it at the project's (`naut check`) |
+| `logix/tag-not-written` | a tag of the manifest that no program names, whose type or name Logix does not take, is left out of the write, so a download leaves it off the controller (`naut logix write`, deploy) |
 | `logix/definitions-refused` | a write or download of the whole project would be refused, because a [definition no program uses](#definitions-no-program-uses) cannot go back as the controller had it (`naut check`) |
 | `logix/alias-shared-input` | two tags alias one rack input point: Logix allows it, and the program reads one signal under two names (`naut check --target logix`, `naut logix write`, deploy) |
 | `logix/st-source` | the text of an ST routine, read again as Logix reads it, did not hold the tokens the tree renders to (a character an L5X file cannot hold, such as a control character or invalid UTF-8, named with its line; or a member written with spaces round the dot, as in `s . Name`, that the program tag rename would change): the routine goes from the tree, without its comments and layout |
@@ -394,7 +435,7 @@ the writer gives it back on that alias tag, so the tag keeps its identity.
 It's for an alias tag (one with `alias:`) only. Logix Designer drops the
 GUID from any other tag when it imports the project, so on a base tag the
 key is an error, and so is a value that isn't a GUID. `naut logix diff`
-compares only whether the GUID is there, not its value.
+[compares the GUID by its value](/guides/logix-diff/#it-fails-closed).
 
 A fifth key, `message`, carries a MESSAGE tag that no `MSG` sends (a CIP
 Generic message, or any message with no `READ`/`WRITE` form): its
@@ -437,12 +478,14 @@ END_TYPE
 | `required` | block parameter | `true`, `false` | Input and InOut `true`, Output `false` | whether a call must wire it |
 | `visible` | block parameter | `true`, `false` | `true` | whether the instruction shows the pin |
 | `hidden` | UDT member | `true`, `false` | `false` | whether Studio hides the member |
+| `bit` | UDT member (a `BOOL`) | a host and a bit, like `ZZZZZZZZZZPanel1.0` | none | the bit it is of a SINT that Studio adds to the type and hides. The import writes it for every BOOL of a type, and the writer puts the same hosts back. Once an edit has made another shape (a BOOL added without one, a bit used twice), they are all written as plain BOOLs, and Studio packs them itself |
 | `constant` | program tag (a program's `VAR`) | `true`, `false` | `false` | a Logix Constant tag: logic may not write it |
 | `pre-of` | block local, program tag (a `DINT`) | a timer or counter instance, `t` or `Ts[2]` | none | the variable stands for that block's `.PRE`: no tag is written, every use is spelled `t.PRE`, and its value is the PRE in the tag's data. The import writes it for a box that writes `t.PRE` |
 | `revision` | `FUNCTION_BLOCK` | `major.minor`, like `2.1` | `1.0` | the Add-On Instruction's revision |
 | `vendor` | `FUNCTION_BLOCK` | text, `""` for an empty one | none: no Vendor attribute is written | its vendor |
 | `class` | `FUNCTION_BLOCK` | `Standard`, `Safety`, `none` | `Standard` | its class; `none` is an export that states no Class attribute |
 | `created-by`, `created-date`, `edited-by`, `edited-date`, `software-revision` | `FUNCTION_BLOCK` | text | the writer's own (`nautilus`, `2026-01-01T00:00:00.000Z`, the target's version) | the definition's header as an import carried it |
+| `not-carried` | `FUNCTION_BLOCK` | the local tags and their types, like `"H : Sealed1"` | none | local tags of the controller's Add-On Instruction that the import could not declare, because their type is [source-protected](#definitions-no-program-uses). `naut logix write` of the whole project and a download that would send the block are refused: they would take the tags off the controller. Deleting the key says you want the block without those tags: a download then removes them on the controller, and `naut logix diff` shows them as CHANGED |
 | `description` | `FUNCTION_BLOCK` | text, `$` escapes a quote (`$"`), a line break (`$N`) and `$$` | a generated line | the definition's Description; `""` writes none |
 
 `naut logix import` writes the pragma wherever the upload is not at the
@@ -600,11 +643,86 @@ name. A rung with no nautilus form is never guessed at:
   reason it was not kept.
 - The import's summary counts the kept rungs by reason.
 
+The import checks its own ladder: it writes each imported ladder routine and
+Add-On Instruction back through the Logix writer and compares every rung with
+the export's. A rung that does not come back as the controller has it is kept
+as its Logix text (reason `self-check`), or as a comment where Logix text can't
+hold it (a rung that names a timer, counter or block instance), and then the
+routine is not complete. A routine the writer refuses comes in as not complete
+too. Structured text and function block diagram routines are not checked this
+way.
+
 `--comm-path` and `--host` fill in how to reach the controller.
 
 A ladder `TND` comes in as the `( RETURN )` coil and goes back out as `TND`:
 both end only the routine they are in (a main routine, a called routine or an
 Add-On Instruction's logic). It must be the last element of its rung.
+
+### Names that are IEC keywords
+
+Logix takes a tag, program, data type, member or Add-On Instruction called
+`Retain`, `Type` or `Constant`. Those words are the language's own in
+IEC 61131-3, so the import puts one `_` after such a name (`Retain_`), and
+every write, online edit and diff takes it off again: the controller keeps
+its own name. A tag `retain` of program `Line` is `Line_retain_` in the tag
+file. A name you write that way yourself goes to the controller the same
+way.
+
+Logix refuses 25 words as the name of a tag, a data type, an Add-On
+Instruction, one of its parameters or a local tag: `IF`, `THEN`, `ELSIF`, `ELSE`,
+`END_IF`, `FOR`, `TO`, `BY`, `DO`, `END_FOR`, `WHILE`, `END_WHILE`, `REPEAT`,
+`UNTIL`, `END_REPEAT`, `CASE`, `OF`, `END_CASE`, `RETURN`, `EXIT`, `AND`, `OR`,
+`NOT`, `XOR` and `MOD`. A write refuses them (`logix/name`), by name and source
+line, before anything is sent: rename it. This holds for a Logix program's own
+tag too (`Line_if_` for program `Line`'s `If`), whoever names it. A data type
+or Add-On Instruction cannot be called like one of Logix's own types either
+(`Timer` or `Counter` with members other than the import's stand-in, `Int`,
+`Real`, `Bool`, `String`, `Dint`, `Lreal`); an Add-On Instruction cannot be
+called `Time`, `Sint`, `Lint` or `Uint` (a type of that name is read as the
+builtin), nor like an instruction the writer emits (`Xic`, `Ons`, `Move` …).
+
+A data type's member takes every word, these 25 included: a member `Mod_` or
+`And_` in the project is the controller's `Mod` or `And`, and an upload that has
+one imports and writes back as it was. `TRUE` and `FALSE` stay refused as a
+name of any kind, a member's too: Logix takes the name, nautilus does not,
+because `TRUE` is a literal here. Every other word of the language is a name on
+the controller, as it is here.
+
+A Logix tag called `True` or `False` (any case) is a name Logix takes, and in
+its structured text and FBD the name is the tag: with a tag `True` at 0,
+`y := True;` stores 0. In nautilus it is the literal. So `naut logix import`
+does not carry an ST routine, an FBD sheet, or an Add-On Instruction's ST or
+FBD body that names such a tag by a bare name, an element or a bit of it
+(`True[0]`, `True.3`) or as a program's (`\Prog.True`); a member `x.True`, a
+string and a comment name nothing. It is incomplete, and the note names the
+tag: rename it in Logix and export again. A rung's `CPT` or `CMP` text that
+names a BOOL tag so called stays as its Logix text. A ladder rung that names
+the tag as an operand is kept as its Logix text and goes back as it was; a tag
+the import declares anyway (a block's local or parameter, a tag no rung names)
+comes in as `True_`, and `naut logix write` refuses that name until it is
+renamed.
+
+`naut logix write` refuses, by line, what Logix would read as that tag: a
+compare against a BOOL literal (`EQ(b, TRUE)`: use a contact on `b`, negated
+for `FALSE`; `NE` the other way) and a contact or a coil on the literal itself
+(leave out a contact that is always true). A BOOL literal anywhere else (a
+`MOVE`, an ST assignment, a block's argument) is sent as 1 or 0.
+
+### The instruction a box was
+
+`{ d := a + b }` is what both `ADD(a,b,d)` and `CPT(d,a + b)` compute. Where
+the controller's instruction is not the one the writer picks for that shape,
+the import names it on the assignment, and it goes back as it was:
+
+```
+{ d := a + b (* @logix CPT *) }    { n := 0 (* @logix CLR *) }
+{ d := -a (* @logix NEG *) }       { n := a MOD 3 (* @logix MOD *) }
+```
+
+The name says which box, and nothing about the value. Change the value to one
+that box can't state, and the writer picks the instruction from the shape
+again; delete the comment for the same. An `SQR` and an `XPY` have no such name
+and go back as a `CPT`: Logix Designer 36 renamed both (`SQRT`, `EXPT`).
 
 An ST routine comes in as written, but for what Logix spells otherwise
 (each a fixed mapping, on the line the export has it): a string
@@ -642,6 +760,14 @@ instance's own parameter, which keeps its value, as IEC does. A call with
 another number of operands, an expression, a hexadecimal, signed-plus or
 underscored number, `TRUE` or `FALSE` as an operand, or an instance that is not
 a tag of that type is refused by line, and the routine is reported incomplete.
+
+A ladder call comes in the same way: `Pump(p1,5,n)` is
+`p1:Pump(Speed := 5, Total => n)`. An input the call has no operand for is
+left out and the instance carries its stored value; a BOOL one the rung's
+power would land on is bound to itself (`NB := p1.NB`), which writes back as
+no operand. A call of a block with an FBD body stays as its Logix text, named
+in the report, when it is behind a condition (or behind a call with a BOOL
+output): the controller skips such a call, and nautilus could not.
 
 An FBD routine comes in as an FBD program (`.fbd`). Each sheet is a
 `NETWORK` titled with the sheet's description. Each block is spelled the
@@ -832,7 +958,12 @@ A missing or edited `definitions.L5X` is an error
 in `naut check`, so it stops every command that checks the project first.
 
 A source-protected Add-On Instruction is kept the same way. Whether Logix
-Designer takes it back from such a file has not been measured.
+Designer takes it back from such a file has not been measured. A block with a
+local tag of such a type is [marked `not-carried`](#attributes-on-members-parameters-and-blocks-logix),
+and is not sent without it: a project that records its Logix programs still
+sends its routines (online, `--onto`, a download) and leaves the controller's
+block as it is. A project of one ladder or ST routine can't: make the change in
+Logix Designer. The import's notes name such a tag; `naut check` doesn't.
 
 A download is refused before anything is sent, with the same words as the
 write. After it, the check of what the controller holds also looks for each
@@ -962,7 +1093,10 @@ It writes three things:
 
 - **routines**, changed or new. The generated main routine is one of them, so
   moving an entry in `tasks:` is written too;
-- **new tags**, with their values;
+- **new tags**, with their values. A new program tag with the name of a
+  controller tag is refused while an alias or another routine of that program
+  means the controller's, because Logix looks in the program first: give it
+  another name;
 - **block settings** the source states: a timer's or counter's preset, or an FBD
   block's stored value.
 
@@ -1133,6 +1267,27 @@ It prints what the next write replaces. If the routine changes on the controller
 after that upload, the next write refuses again. A block setting is accepted by
 its name, such as `Line.T1.PRE`.
 
+The base also names the controller it was made from. An upload of a controller
+with another name is refused, because the base's record of what that controller
+held says nothing about this one. If it is the same controller under a new name,
+restamp the base with `naut logix base --controller NewName --from now.L5X`; that
+changes only the name, and everything else in the file is still believed, so use
+it for a rename and nothing else. For another controller, run `naut logix import`
+from its export, which writes the project's source files again.
+
+A one-routine project's file holds only its timer and counter presets, and
+names its controller the same way (every verified download or online edit
+writes it). An online edit of another controller does not believe those
+presets: it judges as with no record, refusing a preset the project and the
+controller differ on, and says so; a verified download or online edit then
+records them for that controller. A file that names no controller (an older
+one) is believed as before, and an online edit does not name it while a kept
+tune is in it: it is named when every entry was read from this controller (a
+download, or an edit that keeps no tune), or by the command below. For a
+renamed one, `naut logix base --controller NewName --from now.L5X` works on
+this file too (the plain restamp: it changes the name and no entry, and says
+how many presets the file now vouches for).
+
 A project without the file, or with one that does not read (a merge conflict left
 in it, a format this version does not know), counts as having no base. A routine
 that differs, or that the controller does not have, is then refused until you
@@ -1273,10 +1428,16 @@ and build it, and then:
   - no record of it (a project last sent by an older naut, or a record
     that does not read): refused, as above; nobody can tell who changed
     it. A record that does not read is never written over.
-  A transfer that failed or was refused records nothing. One in doubt
-  (OUTCOME UNKNOWN) clears the record's presets: the controller may now
-  run logic that set one, and until a verified download or online edit
-  records them again any difference is refused. The record judges the
+  The record's presets are cleared on disk before a download or online edit
+  sends anything, and written again only after the verify. They go back as they
+  were only when it is certain the controller holds what it held: a download
+  refused before it began (the start state, a keyswitch that kept the
+  controller in Run), or an import the editor's session answered with an error
+  and then read the routine back unchanged. Any other failure leaves them
+  cleared, and says so in one line, and so does one in doubt (OUTCOME UNKNOWN):
+  the controller may now run logic that set one, and until a verified download
+  or online edit records them again any difference is refused. So a failed
+  transfer can leave a changed `logix-base.json` to commit. The record judges the
   source and controller by what it says, so check it out with the source
   it was written for: a record and a source taken back together (a git
   checkout of an older commit) read a value a later download put on the
@@ -1312,8 +1473,9 @@ and build it, and then:
   cannot be read at first, it goes, with a line that starts with NOT CHECKED.
 - with `--download` alone, prints the download's **plan** and sends
   nothing (below);
-- with `--download --yes --confirm <controller>`, downloads the project,
-  if the manifest allows a download confirmed by flags (below). **That
+- with `--download --yes --confirm <controller> --plan <token>`, downloads
+  the project as that plan says, if the manifest allows a download confirmed
+  by flags (below). **That
   stops the controller.** The controller must be in Program mode already,
   or pass `--program-mode`. Tag values are kept (below); `--reset-values`
   starts every tag at the project's value instead.
@@ -1340,7 +1502,12 @@ DOWNLOAD to DemoLine at AB_ETH-1\192.0.2.21 (plan 2ba33c647617e1b0)
 It ends with the command that downloads exactly that plan:
 `naut logix deploy --download --yes --program-mode --confirm DemoLine --plan
 2ba33c647617e1b0`. `--confirm` is the controller's name as you type it;
-`--plan` is the plan's token. The download uploads the controller again
+`--plan` is the plan's token, and `--yes` needs it: without one the command
+sends nothing and exits with status 1, and, for a one-file project with the
+name right and a plan that is not refused, it prints the plan and the command
+that confirms it. The printed command repeats the project directory,
+`--agent` and `--token-file` you gave; it never holds a `--token`, so add that
+again. The download uploads the controller again
 and refuses, with nothing sent, when the controller no longer matches the
 plan: its logic, I/O modules, tag set (names and types) or identity
 changed, or the project (its source or `nautilus.yaml`), the options
@@ -1413,8 +1580,8 @@ Before anything is sent, a download is also refused when:
 ### Downloads confirmed by flags
 
 `--yes --confirm <controller>` is a download confirmed by flags: a
-script, a pipeline or a recalled shell command can type it, and nobody
-has to read the plan first. So it goes only to a controller whose
+script, a pipeline or a recalled shell command can type it. So it needs the
+token of a plan an earlier run printed (`--plan`), and it goes only to a controller whose
 project allows it, in a line someone reviews:
 
 ```yaml
@@ -1429,7 +1596,7 @@ audit:
 
 Without it (or with `downloads: refused`), the download prints its plan
 and is refused, with nothing sent and exit status 4. Allowed changes
-nothing else: the name is still needed, and every check above still
+nothing else: the name and the plan's token are still needed, and every check above still
 applies. A `--comm-path` that is not `target.logix.comm-path` is refused
 too, also with exit status 4, because the opt-in covers the controller
 the manifest names and no other. The same goes for the logixd: when the
@@ -1453,7 +1620,8 @@ any other value.
 path and say `downloads: allowed`. Without `--comm-path` it downloads to
 the manifest's path, through the manifest's logixd by default, and, with
 `target.logix.serial` set, it reads the controller's serial first and
-refuses another unit or a serial it cannot read (exit status 1).
+refuses another unit or a serial it cannot read (exit status 1). It takes
+two commands too: see [Restoring a whole project](#restoring-a-whole-project).
 
 #### Its audit entry
 
@@ -1557,6 +1725,18 @@ only: an `--agent` or `$NAUTILUS_LOGIXD_URL` naming another is refused.
 It also needs `audit.path` in the manifest, where it records its audit
 entry (#1784).
 
+**Breaking (#1986, v0.24):** `naut logix deploy --download --yes --confirm NAME`
+without `--plan` no longer downloads. It prints the plan and the command that
+confirms it, sends nothing and exits with status 1. A script that downloaded
+in one command now takes two: `naut logix deploy --download` for the plan,
+then, once someone has read it, the command it ends with.
+
+**Breaking (v0.24):** `naut logix download --yes --confirm NAME project.ACD`
+without `--plan` no longer downloads either. It prints what the controller
+would lose and the command that confirms it, sends nothing and exits with
+status 1. It now refuses a safety controller, and pending online edits unless
+you pass `--discard-edits`.
+
 `--program-mode` puts the controller in Program mode as a step of its
 own, and reads the mode back. A controller that stays in Run (its
 keyswitch in RUN) is refused, nothing downloaded and still running. The
@@ -1607,15 +1787,73 @@ value for it, or create it on the controller first), and a setting whose
 place in the tag's packed data is not known (a `BOOL` pin's, an Add-On
 Instruction's parameter: keep the controller's value in the source).
 
-`naut logix download <project.ACD>`, which sends a Logix Designer project
-as it is, needs `--yes --confirm <controller>` too, and
-`--project <dir>`: a project whose `target.logix` names the controller
-(`controller:` is the ACD's name, `comm-path:` is where it goes; a
+#### Restoring a whole project
+
+`naut logix download <project.ACD>` sends a Logix Designer project as it
+is: a backup, or one made in Studio. Nothing on the controller is kept, so
+it goes in two commands (new in v0.24):
+
+```bash
+naut logix download --project line backup.ACD
+naut logix download --yes --program-mode --project line --confirm DemoLine --plan 9c938026f3647f31-tqch6c backup.ACD
+```
+
+The first uploads the controller, prints the plan and sends nothing (exit
+status 2). The plan names the controller (name, processor, serial, mode) and
+the file, and then what the download does: what only the controller has and
+**loses** (tasks, programs, routines, tags, types, modules), what the file has
+otherwise, the online edits pending on the controller, the tags that are
+forced, and how many tags differ in their value alone. Every tag starts at
+the file's value. An export does not say whether forces are enabled, and the
+plan says so. It ends with the second command.
+
+Source-protected code can't be read, and Logix can encode the same code
+differently in another export. So the plan compares what stands in the clear (the
+header with a block's revision and edit date, its parameters, its texts) and
+counts the rest: `source-protected: 3 on both sides, whether their code is the same
+can't be told`. A change to such code after the plan shows in the token only when the
+header changes with it, and otherwise in the change counters (`target.logix.host`).
+
+The plan also keeps what is on the controller now, as an ACD with its values,
+and prints where: `$XDG_STATE_HOME/nautilus/<project>/logix-before/`
+(`~/.local/state/...` without that variable), or the directory `--keep` names.
+The second command keeps a fresh one right before it sends, says where it is
+when it ends, and sends nothing when it can't write it. It ends with
+the command that plans putting that file back.
+
+The token (`--plan`) holds for 15 minutes, and only for this file, these
+options and the controller as the plan read it: its logic, modules, tag set,
+pending edits, forces, identity, and whether it runs, never a tag's value. With
+`target.logix.host` set it also covers the change counters, which are read once
+more just before the send. `--yes` without `--plan`, or with a token that no longer holds, prints the
+new plan and its command, sends nothing and exits with status 1.
+
+The plan is refused, and no token lets it through, when:
+
+- the controller, or the file, is a safety project: use Logix Designer;
+- the file is for another processor (a controller with no project is asked for
+  its own), or `target.logix.serial` pins another
+  unit;
+- online edits are pending on the controller, unless you pass
+  `--discard-edits`;
+- the controller holds a project of another name than the file's, unless you
+  name it with `--replaces NAME`. This also lets a file of another name go to
+  the controller your `target.logix.controller` names.
+
+A controller with no project has nothing to lose: the plan says so, and its
+token still covers the file and the unit. This case has not been tried on a
+real controller, and the plan says that too.
+
+When the controller's mode can't be read, the plan tells you to take it that it
+runs and stops. If it can be read before the send and the controller runs, the
+download is refused and you plan again.
+
+It needs `--project <dir>`: a project whose `target.logix` names the
+controller (`controller:` is the ACD's name, `comm-path:` is where it goes; a
 `--comm-path` is refused when it is not the target's) and says
-`downloads: allowed`. Without one it is refused, nothing sent, exit
-status 4. The name is checked against the controller (uploaded first) and
-the project before anything is sent, and a project for another controller
-or processor is refused.
+`downloads: allowed`. Without one it is refused, nothing sent, exit status 4.
+The controller stays in Program mode afterwards, and this command does not
+read it back.
 A download call that fails is **OUTCOME UNKNOWN**: the controller may hold
 part of the project and be stopped in Program mode, so check what it runs
 before anything else. Only the SDK's refusal of a plain download to a
@@ -1752,6 +1990,7 @@ changed survive. Tag by tag:
 | a structure (UDT) or Add-On Instruction instance whose type is defined the same on both sides | **the controller's value**, every member |
 | a `TIMER` or `COUNTER` | the controller's accumulator and status bits; **the preset is the project's**, because a literal `PT := T#30S` is code and a changed one must take effect |
 | an Add-On Instruction instance whose block body has a timer or counter with a changed literal preset (`t1:TON(PT := T#5S)` → `T#2S`) | **the controller's parameters**; its locals (timers, counters, the rest) **start at the new definition**, reported (`MainProgram.dly: parameters kept, locals start at the new definition (Delay's local t1.PRE 5000 → 2000)`). The controller exports an instance's locals only in a packed form, so the new preset cannot be put in alone. The block's inputs are rewritten by its call every scan anyway, so what this keeps is mostly its outputs |
+| an Add-On Instruction input the call leaves out, where the running rungs pass a literal and the controller holds that literal (nautilus before #1977 wrote a 0 there) | **the project's value**, reported (`MainProgram.h1.Wait: 0 → 1500`). Where it is not certain that the rung wrote it (somebody tuned it, two calls pass different literals, or the call may not be scanned every scan: behind a contact, after a jump, in a routine nothing calls), the controller's value stays, reported with why. An instance inside another block's body is not looked at |
 | type, dimensions or the type's definition changed | the project's initial value, reported (`SpareSP: DINT → REAL`) |
 | a constant in the project | the project's value |
 | only in the project | the project's initial value, reported as new |
@@ -1765,7 +2004,10 @@ minute (the import and build) before the controller stops: a value the
 program changes in that window is not carried. A changed `init:` in
 `nautilus.yaml` does not override a kept value, since the controller's
 value wins; use `--reset-values` (or change the tag's value live) when the
-project's value must win. A ladder timer becoming an ST one changes its
+project's value must win. An online edit writes no tag data: it names each
+left-out input that keeps an old rung's literal, and once it has replaced
+that rung a later download keeps the value too, so write the value, or
+download instead of editing online. A ladder timer becoming an ST one changes its
 type (`TIMER` → `FBD_TIMER`), so it starts fresh.
 
 `naut logix mode [--yes run|program] <project-dir>` reads or changes the
@@ -1914,8 +2156,16 @@ Nothing is sent, and the reason is named, for:
 - anything that refuses `naut logix write --onto`, and an item that differed at the
   import (a download would replace it);
 - a new tag that no routine of the download names;
-- a routine that names an alias tag: what an import does to an alias is not
-  measured yet, so send such a routine with an online edit;
+- an alias tag whose import is not measured: one of a produced or consumed tag,
+  a block instance, a MESSAGE or a program parameter that a changed routine
+  names, and one of an I/O point with comments of its own;
+- an alias tag of another program with comments of its own, when a changed
+  routine names its target: the import would lose them;
+- a new alias tag of a tag or a module that the controller does not have and the
+  download does not add. A member, a bit, an element or a point that does not
+  exist is not checked here: Logix's build fails on it, and nothing is sent either;
+- an alias tag (`alias:`) moved to another target: change it in Studio and import
+  again;
 - a definition no program uses that a write of the whole project refuses (its
   source edited since the import, say);
 - `--yes` without the plan's `--plan` token: plan first;
@@ -1974,7 +2224,8 @@ name to `confirm`, and sends nothing. A `download` must carry `confirm`
 older extension's `"yes": true` alone is refused, saying to update the
 extension. A download's `done` event carries `valuesKept` and the
 `resets`. `POST /api/logix/run` puts the controller back in Run, only
-right after a verified download that found it in Run. The answer is a stream of JSON lines (`progress` events, then
+right after a verified download that found it in Run; with an `auth:` block
+it needs the `deploy` permission, as the download does. The deploy answer is a stream of JSON lines (`progress` events, then
 `done` or `error`; an `error` with `"outcome": "unknown"` failed after
 the write to the controller began, and is journalled `unknown`). Only
 one deploy runs at a time. The server needs

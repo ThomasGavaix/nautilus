@@ -54,11 +54,14 @@ import (
 	"math"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/joyautomation/nautilus/lang/fbcatalog"
 	"github.com/joyautomation/nautilus/lang/ir"
+	"github.com/joyautomation/nautilus/lang/l5x"
 	"github.com/joyautomation/nautilus/lang/ld"
 	"github.com/joyautomation/nautilus/lang/lint"
 	"github.com/joyautomation/nautilus/lang/st"
@@ -72,10 +75,20 @@ type Options struct {
 	// purpose but differently from nautilus, for the CLI to print. Never a
 	// refusal (those are Diags).
 	Warn func(string)
+	// TreeSTBlocks writes every ST Add-On Instruction body as the tree
+	// renders it, not as its own text: the text a naut wrote before bodies
+	// went out as their own, which `naut logix diff` knows an upload by.
+	TreeSTBlocks bool
 	// Quiet is the warning rules the project switches off (nautilus.yaml
 	// check: disable:, lower-case IDs). Warn is not called for them.
 	// Another rule named here (an error) is not switched off.
 	Quiet map[string]bool
+	// NeverSentWhole says no whole project written with these options is
+	// ever sent: it is rendered for the diff, and for the plans that send
+	// single routines by it. A block the project holds in part (@logix
+	// not-carried) is then written as it is, so the rest can be compared.
+	// Left out, such a block refuses the write.
+	NeverSentWhole bool
 	// Controller is the Logix controller (project) name. Default: the
 	// nautilus PROGRAM name.
 	Controller string
@@ -183,6 +196,10 @@ type Options struct {
 	// ladder or ST routine of Program gives each back as its program tag,
 	// and leaves another program's out (progtags.go).
 	ProgramTags map[string]ProgramTag
+	// checkTags is ProgramTags for a rules check (CheckProgramWarnings),
+	// which reads one file and does not know its Logix program: a name is
+	// judged by it, and nothing is moved to a program.
+	checkTags map[string]ProgramTag
 	// Side is the side code: logic nautilus adds beside the user's
 	// program, in its own Logix program scheduled after it, for testing,
 	// verification and metrics. Nothing of it touches the user's routine.
@@ -208,6 +225,7 @@ func (o Options) withDefaults(program string) Options {
 			*p = v
 		}
 	}
+	program = l5x.LogixName(program) // PROGRAM Retain_ is the controller's Retain
 	def(&o.Controller, program)
 	def(&o.Program, program)
 	def(&o.Routine, "MainRoutine")
@@ -437,12 +455,12 @@ func Check(src string, libs ...string) ([]Diag, error) {
 }
 
 // checkLD lowers ladder source as Check does, for its warnings too.
-func checkLD(src string, libs ...string) (*lowered, error) {
+func checkLD(src string, tags map[string]ProgramTag, libs ...string) (*lowered, error) {
 	m, err := ld.Graph(src, libs...)
 	if err != nil {
 		return nil, err
 	}
-	return lowerSrc(m, src, Options{Libs: libs, check: true}.withDefaults(m.Name)), nil
+	return lowerSrc(m, src, Options{Libs: libs, check: true, checkTags: tags}.withDefaults(m.Name)), nil
 }
 
 // Write lowers ladder source to an L5X controller export. Diagnostics are
@@ -467,7 +485,7 @@ func Write(src string, opts Options) ([]byte, []Diag, error) {
 		return nil, nil, err
 	}
 	lw := lowerSrc(m, src, opts)
-	lw.refuseCarried()
+	lw.refuseUnsendable()
 	if len(lw.diags) > 0 {
 		return nil, lw.diags, nil
 	}
@@ -518,6 +536,9 @@ type lowered struct {
 	// instance whose .PRE it stands for (preof.go).
 	preOf    map[string]preAlias
 	genNames map[string]string
+	// genMarkers maps a generated bit to the header marker (edge-rung,
+	// en-rung) of the rung that took it, for the clash's diagnostic.
+	genMarkers map[string]string
 	// strTypes are the libraries' aliases of STRING, usedStr the ones a
 	// declaration uses (their <DataType>s), strWarned the instructions
 	// that warned logix/string-unmeasured (strings.go).
@@ -547,7 +568,10 @@ type lowered struct {
 	allDecls []st.TypeDecl
 	// typeSrc is the library source each raw type is declared in, for
 	// its descriptions (types.go).
-	typeSrc map[string]*commentSrc
+	typeSrc map[string]*fbcatalog.CommentSrc
+	// declName and declDesc are the declaration being lowered and the
+	// description its trailing comment gives (declDescription).
+	declName, declDesc string
 	// enums are the enumerations the libraries declare, by ir.NameKey
 	// (enum.go): DINT tags, their members integers.
 	enums map[string]*ir.EnumDef
@@ -681,11 +705,14 @@ func lowerSrc(m *ld.Model, src string, opts Options) *lowered {
 			lw.scanPresets(r.Elements)
 		}
 	}
+	cs := fbcatalog.NewCommentSrc(src)
 	for _, v := range m.Vars {
 		if v.POU == "" {
+			lw.declName, lw.declDesc = strings.ToLower(v.Name), lw.declDescription(cs, m.Vars, v)
 			lw.declare(v)
 		}
 	}
+	lw.declName, lw.declDesc = "", ""
 	for _, v := range implicit {
 		lw.declare(v)
 	}
@@ -709,6 +736,7 @@ func lowerSrc(m *ld.Model, src string, opts Options) *lowered {
 	lw.checkCarriedMessages()
 	lw.programTagsBack()
 	lw.side()
+	lw.namesForLogix()
 	return lw
 }
 
@@ -813,7 +841,15 @@ func (lw *lowered) declare(v ld.VarDecl) {
 	// The manifest seeds a controller tag the program declares
 	// VAR_EXTERNAL, never a program variable written at controller scope.
 	external := strings.EqualFold(v.Section, "VAR_EXTERNAL")
-	if !lw.checkName(v.Name, v.Line, "") {
+	if lw.pulseInstance(v) {
+		// Not a tag, so no tag name either: its call is an ONS on the
+		// storage bit its rung's header names (pulse.go).
+		if v.Init != "" {
+			lw.diag(ruleInit, v.Line, "", "%s: an R_TRIG written as an ONS takes no initializer; its storage bit is the header's", v.Name)
+		}
+		return
+	}
+	if !lw.checkTagName(v.Name, external, v.Line) {
 		return
 	}
 	typ := strings.TrimSpace(v.Type)
@@ -1046,7 +1082,9 @@ func (lw *lowered) declare(v ld.VarDecl) {
 		switch u {
 		case "TP", "CTD", "CTUD":
 			alt = "its IEC load/reset semantics differ from the Logix instruction; " + alt
-		case "R_TRIG", "F_TRIG":
+		case "R_TRIG":
+			alt = pulseAlt(v.Name)
+		case "F_TRIG":
 			alt = "use an edge contact (+Name / -Name) in the rung instead"
 		case "WORD", "DWORD", "LWORD", "BYTE", "UINT", "UDINT", "USINT", "ULINT", "LINT":
 			alt = "Logix has no unsigned or bit-string atomics; declare the signed width (SINT, INT, DINT)"
@@ -1081,8 +1119,11 @@ func instanceInit(a *aoiDef, name, text string, external bool, inits map[string]
 }
 
 func (lw *lowered) addTag(t tagDef) {
-	if t.Desc == "" {
+	if t.Desc == "" && !lw.inAOI { // the manifest's descriptions are the controller tags'
 		t.Desc, _, _ = ir.Lookup(lw.opts.Descs, t.Name)
+	}
+	if t.Desc == "" && lw.declName != "" && strings.ToLower(t.Name) == lw.declName {
+		t.Desc = lw.declDesc
 	}
 	if lw.declAttrs != nil {
 		t.ext, t.radixOv = lw.declAttrs.ExternalAccess, lw.declAttrs.Radix
@@ -1107,13 +1148,59 @@ func (lw *lowered) addTag(t tagDef) {
 // checkName enforces Logix tag naming: 40 characters at most, a letter or
 // underscore first, and no consecutive or trailing underscores.
 func (lw *lowered) checkName(name string, line int, rung string) bool {
+	return lw.checkNameAs(name, name, "", line, rung)
+}
+
+// checkTagName is checkName for a tag the program declares. A tag that is a
+// Logix program's own (Options.ProgramTags) is judged by its name there:
+// <Program>_<Tag> is nautilus's name for it, and never reaches Logix.
+func (lw *lowered) checkTagName(name string, external bool, line int) bool {
+	if external {
+		for _, tags := range []map[string]ProgramTag{lw.opts.ProgramTags, lw.opts.checkTags} {
+			if pt, ok := tags[strings.ToLower(name)]; ok {
+				return lw.checkNameAs(programTagShown(name, pt), pt.Name, strings.TrimSuffix(name, pt.Name), line, "")
+			}
+		}
+	}
+	return lw.checkName(name, line, "")
+}
+
+// checkNameAs judges name, the one Logix gets, and reports it as shown.
+// prefix is what nautilus's name has ahead of it.
+func (lw *lowered) checkNameAs(shown, name, prefix string, line int, rung string) bool {
+	return lw.checkNameKind(shown, name, prefix, line, rung, false)
+}
+
+// checkMemberName is checkName for a member of a type, which takes every
+// word of the language but TRUE and FALSE.
+func (lw *lowered) checkMemberName(name string, line int) bool {
+	return lw.checkNameKind(name, name, "", line, "", true)
+}
+
+func (lw *lowered) checkNameKind(shown, name, prefix string, line int, rung string, member bool) bool {
+	operator, logixName := l5x.OperatorName, l5x.LogixName
+	if member {
+		operator, logixName = l5x.MemberOperatorName, l5x.LogixMemberName
+	}
+	if word, ok := operator(name); ok {
+		lw.diag(ruleName, line, rung, "%s", operatorWhy(shown, word))
+		return false
+	}
+	name = logixName(name)
+	// A program's own tag is judged by its name on the controller too: a
+	// Logix program has no tag called If, so an imported project has none,
+	// and one written by hand is refused whoever names it.
+	if !member && l5x.ReservedWord(name) {
+		lw.diag(ruleName, line, rung, "%s", reservedWhy(shown, strings.ToUpper(name)))
+		return false
+	}
 	switch {
 	case !nameRe.MatchString(name):
-		lw.diag(ruleName, line, rung, "%s: a Logix tag name is letters, digits and underscores, starting with a letter or underscore; rename it", name)
+		lw.diag(ruleName, line, rung, "%s: a Logix tag name is letters, digits and underscores, starting with a letter or underscore; rename it", shown)
 	case len(name) > 40:
-		lw.diag(ruleName, line, rung, "%s: a Logix tag name is at most 40 characters, this one is %d; rename it shorter", name, len(name))
+		lw.diag(ruleName, line, rung, "%s: a Logix tag name is at most 40 characters, this one is %d; rename it shorter", shown, len(name))
 	case strings.Contains(name, "__") || strings.HasSuffix(name, "_"):
-		lw.diag(ruleName, line, rung, "%s: a Logix tag name cannot have consecutive or trailing underscores; rename it, e.g. %s", name, tidyUnderscores(name))
+		lw.diag(ruleName, line, rung, "%s: a Logix tag name cannot have consecutive or trailing underscores; rename it, e.g. %s", shown, prefix+tidyUnderscores(name))
 	default:
 		return true
 	}
@@ -1145,15 +1232,46 @@ func enumMembers(e *ir.EnumDef) string {
 // name is a pure function of the rung and reference, so a regeneration of
 // unchanged source yields the same tags and the project does not drift.
 func (lw *lowered) genTag(name string, line int, rung string) {
-	if first, ok := lw.genNames[strings.ToLower(name)]; ok {
+	lw.genTagMarked(name, line, rung, "")
+}
+
+// genTagMarked is genTag for a bit of a rung whose header names the rung
+// its generated bits are named after, marker that marker's text
+// (pragma.EdgeRungMarker, pragma.EnRungMarker), "" for none: a clash then
+// names the marker, which a copied rung carries.
+func (lw *lowered) genTagMarked(name string, line int, rung, marker string) {
+	key := strings.ToLower(name)
+	if first, ok := lw.genNames[key]; ok {
 		// Two one-shots (or two enable helpers) on one storage bit would
 		// each see the other's edge; the names collide when a rung name
 		// and a reference run together (rung r with a_X, rung r_a with
-		// X) or a reference ends in a counter suffix (X and X_2).
-		lw.diag(ruleName, line, rung, "generated tag %s is already the storage of another instruction (rung %s): two instructions would share one bit; rename a rung or a reference", name, first)
+		// X) or a reference ends in a counter suffix (X and X_2), or when
+		// a marker names a rung with the same edge or call (a copied rung
+		// keeps its marker).
+		var marks, kinds []string
+		for _, m := range []struct{ rung, text string }{{first, lw.genMarkers[key]}, {rung, marker}} {
+			if m.text == "" {
+				continue
+			}
+			marks = append(marks, fmt.Sprintf("rung %s's (* %s *)", m.rung, m.text))
+			if f := strings.Fields(m.text); len(f) > 1 && !slices.Contains(kinds, f[1]) {
+				kinds = append(kinds, f[1])
+			}
+		}
+		fix := "rename a rung or a reference"
+		if len(marks) > 0 {
+			fix = "rename a rung or a reference, or change or remove the " + strings.Join(kinds, " or ") + " marker that names the bit, " + strings.Join(marks, " or ")
+		}
+		lw.diag(ruleName, line, rung, "generated tag %s is already the storage of another instruction (rung %s): two instructions would share one bit; %s", name, first, fix)
 		return
 	}
-	lw.genNames[strings.ToLower(name)] = rung
+	lw.genNames[key] = rung
+	if marker != "" {
+		if lw.genMarkers == nil {
+			lw.genMarkers = map[string]string{}
+		}
+		lw.genMarkers[key] = marker
+	}
 	if len(name) > 40 {
 		lw.diag(ruleName, line, rung, "generated tag %s is %d characters (Logix allows 40); shorten the rung name or the reference", name, len(name))
 		return
@@ -1332,7 +1450,7 @@ func WriteProgram(path, src string, opts Options) ([]byte, []Diag, error) {
 // CheckProgramWarnings is CheckProgram plus the warnings a write would give
 // (Options.Warn), each on its line: what the writer writes on purpose but
 // not as nautilus would. A warning refuses nothing.
-func CheckProgramWarnings(path, src string, libs ...string) (diags, warnings []Diag, err error) {
+func CheckProgramWarnings(path, src string, tags map[string]ProgramTag, libs ...string) (diags, warnings []Diag, err error) {
 	if Language(path) == "fbd" {
 		w, err := lowerFBD(src, Options{Libs: libs})
 		if err != nil {
@@ -1341,7 +1459,7 @@ func CheckProgramWarnings(path, src string, libs ...string) (diags, warnings []D
 		return w.diags, w.warns, nil
 	}
 	if Language(path) == "st" {
-		lw, err := lowerST(src, Options{Libs: libs})
+		lw, err := lowerST(src, Options{Libs: libs, checkTags: tags})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1352,7 +1470,7 @@ func CheckProgramWarnings(path, src string, libs ...string) (diags, warnings []D
 		// A ladder program's own rules do not warn; the blocks it calls
 		// do (strings.go). A pragma that names one of the target's
 		// errors, or no rule, still says so.
-		lw, err := checkLD(src, libs...)
+		lw, err := checkLD(src, tags, libs...)
 		if err != nil {
 			return nil, nil, err
 		}

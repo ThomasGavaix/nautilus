@@ -105,7 +105,7 @@ func (c *Carried) insteadOf(name string) (Definition, bool) {
 		return Definition{}, false
 	}
 	for _, d := range c.Instead {
-		if strings.EqualFold(d.Name, name) || strings.EqualFold(l5x.Ident(d.Name), name) {
+		if strings.EqualFold(d.Name, name) {
 			return d, true
 		}
 	}
@@ -259,6 +259,33 @@ func typeSource(lines []string, td st.TypeDecl) string {
 		}
 	}
 	return strings.Join(lines[at:end+1], "\n")
+}
+
+// refuseUnsendable is what a document of the whole project cannot be sent
+// with: the definitions the caller refuses (refuseCarried), and a block that
+// is here without a local tag the controller's has (@logix not-carried),
+// since sending it takes the tag out of the controller's Add-On Instruction.
+// A partial of one routine sends no block and does not ask.
+func (lw *lowered) refuseUnsendable() {
+	lw.refuseCarried()
+	if lw.opts.NeverSentWhole {
+		return
+	}
+	for _, a := range lw.aoiOrder {
+		if a.header.NotCarried != "" {
+			lw.diag(ruleDefinitions, 0, "", "%s is here without its local tag(s) %s: nautilus has no declaration for their type (it is source-protected, or one nautilus cannot declare), so the import left them out, and sending the block would take them out of the controller's. If you have declared them yourself, delete the `@logix not-carried` line. %s", a.Name, a.header.NotCarried, onlyRoutines(a.Name))
+		}
+	}
+	for _, u := range lw.writtenTypes() {
+		if u.NotCarried != "" {
+			lw.diag(ruleDefinitions, u.Line, "", "type %s is here without its member(s) %s: nautilus has no declaration for their type (an Add-On Instruction, or one that is source-protected), so the import left them out, and sending the type would take them out of the controller's. If you have declared them yourself, delete the `@logix not-carried` line. %s", u.Name, u.NotCarried, onlyRoutines(u.Name))
+		}
+	}
+}
+
+// onlyRoutines is what still goes where a block or a type cannot be sent.
+func onlyRoutines(name string) string {
+	return "A project that records its Logix programs (target.logix.programs) still sends its routines, online, with `naut logix write --onto` or by a download, and leaves the controller's " + name + " as it is; for any other, make the change in Studio"
 }
 
 // refuseCarried is the project's refusals (Carried.Refused) as

@@ -8,6 +8,8 @@ import (
 
 	"github.com/joyautomation/nautilus/lang/fbcatalog"
 	"github.com/joyautomation/nautilus/lang/ir"
+	"github.com/joyautomation/nautilus/lang/l5x"
+	"github.com/joyautomation/nautilus/lang/ld"
 	"github.com/joyautomation/nautilus/lang/st"
 )
 
@@ -36,6 +38,10 @@ type udt struct {
 	Desc    string
 	Members []udtMember
 	Line    int
+	// NotCarried names the members the controller's type has and this one
+	// is without ("Hm : Hidden1"): the import had no declaration for their
+	// type. A write that sends the type is refused (refuseUnsendable).
+	NotCarried string
 	// Start is a value of the type as the runtime starts it (ir.Zero:
 	// every member's declared initial value, `SpeedSP : REAL := 50.0;`,
 	// else its type's zero), for the data of every tag of the type.
@@ -43,7 +49,11 @@ type udt struct {
 }
 
 type udtMember struct {
-	Name     string
+	Name string
+	// Key is the member's name in the project, which an init: and the
+	// type's start value go by; Name becomes the controller's
+	// (namesForLogix).
+	Key      string
 	DataType string // Logix atomic, or a UDT name
 	Dim      int
 	Struct   *udt // set for a UDT member
@@ -54,6 +64,10 @@ type udtMember struct {
 	// are Logix's defaults: Read/Write, the type's usual radix, shown).
 	ext, radixOv string
 	hidden       bool
+	// host and bit are the hidden SINT a BOOL member is a bit of, as its
+	// @logix bit says; host is "" for none (hostBits).
+	host string
+	bit  int
 }
 
 // loadTypes parses every library source for TYPE declarations. Problems
@@ -62,14 +76,14 @@ func (lw *lowered) loadTypes() {
 	lw.types = map[string]*udt{}
 	lw.strTypes, lw.usedStr = map[string]*strType{}, map[string]*strType{}
 	lw.rawTypes = map[string]*st.TypeDecl{}
-	lw.typeSrc = map[string]*commentSrc{}
+	lw.typeSrc = map[string]*fbcatalog.CommentSrc{}
 	lw.allDecls = nil
 	for _, lib := range lw.opts.Libs {
 		prog, err := st.Parse(lib)
 		if err != nil {
 			continue // the compiler reports a broken library; not ours
 		}
-		var cs *commentSrc
+		var cs *fbcatalog.CommentSrc
 		for i := range prog.TypeDecls {
 			td := &prog.TypeDecls[i]
 			lw.allDecls = append(lw.allDecls, *td)
@@ -77,7 +91,7 @@ func (lw *lowered) loadTypes() {
 			if _, ok := td.Type.(*st.StructType); ok {
 				lw.rawTypes[strings.ToLower(td.Name)] = td
 				if cs == nil {
-					cs = newCommentSrc(lib)
+					cs = fbcatalog.NewCommentSrc(lib)
 				}
 				lw.typeSrc[strings.ToLower(td.Name)] = cs
 			}
@@ -101,7 +115,10 @@ func (lw *lowered) resolveType(name string, line int, use string) (*udt, bool) {
 	}
 	lw.types[key] = nil // guards recursion
 	src := lw.typeSrc[key]
-	u := &udt{Name: td.Name, Line: td.Pos.Line, Desc: src.trailingComment(td.Pos.Line)}
+	u := &udt{Name: td.Name, Line: td.Pos.Line, Desc: src.TrailingComment(td.Pos.Line)}
+	if pf, has := lw.pragmaAt(src.Src(), td.Pos.Line); has && pf.Kind == "type" {
+		u.NotCarried = pf.NotCarried
+	}
 	// STRUCT EXTENDS is flattened: a Logix UDT has no inheritance, so it
 	// gets the base's members first, then its own. A chain that cannot be
 	// flattened (a missing or non-struct base, a cycle, a member that repeats
@@ -138,15 +155,28 @@ func (lw *lowered) resolveType(name string, line int, use string) (*udt, bool) {
 			good = false
 			continue
 		}
-		m.Desc = src.trailingComment(f.Pos.Line)
+		m.Desc = src.TrailingComment(f.Pos.Line)
 		if src != nil {
-			if pf, has := lw.pragmaAt(src.src, f.Pos.Line); has {
-				if !lw.checkPragmaFor(pf, m.DataType, "type "+td.Name+" member "+f.Name, m.Struct != nil || m.Str, true, "external-access", "radix", "hidden") {
+			if pf, has := lw.pragmaAt(src.Src(), f.Pos.Line); has {
+				if !lw.checkPragmaFor(pf, m.DataType, "type "+td.Name+" member "+f.Name, m.Struct != nil || m.Str, true, "external-access", "radix", "hidden", "bit") {
 					good = false
 					continue
 				}
 				m.ext, m.radixOv = pf.ExternalAccess, pf.Radix
 				m.hidden = pf.Hidden != nil && *pf.Hidden
+				if pf.Bit != "" && (m.DataType != "BOOL" || m.Dim > 0) {
+					lw.diag(rulePragma, pf.Line, "", "type %s member %s: @logix bit is for a BOOL member, and this one is not (line %d of the file that declares it): remove it", td.Name, f.Name, pf.Line)
+					good = false
+					continue
+				}
+				if i := strings.LastIndexByte(pf.Bit, '.'); i > 0 {
+					m.host = pf.Bit[:i]
+					m.bit = int(pf.Bit[i+1] - '0') // one digit, 0 to 7 (logix/pragma)
+					if !lw.checkName(m.host, pf.Line, "") {
+						good = false
+						continue
+					}
+				}
 			}
 		}
 		u.Members = append(u.Members, m)
@@ -157,13 +187,49 @@ func (lw *lowered) resolveType(name string, line int, use string) (*udt, bool) {
 		}
 		return nil, false
 	}
+	hostBits(u.Members)
 	lw.types[key] = u
 	return u, true
 }
 
+// hostBits keeps the hosts an import's @logix bit states where they still
+// are the shape Studio makes of a type's BOOLs: every BOOL is a bit of a
+// host, each host's bits stand together and in order, and no member has a
+// host's name. Once an edit has made another shape of them (a BOOL added, a
+// bit used twice), none is kept: they are written as BOOLs, as those of a
+// type nobody imported are, and Studio packs them itself. Logix reads names
+// without case, so a host spelled two ways is one host, by its first spelling.
+func hostBits(ms []udtMember) {
+	taken := map[string]bool{}
+	for _, m := range ms {
+		taken[strings.ToLower(l5x.LogixMemberName(m.Name))] = true
+	}
+	host, first, next, ok := "", "", 0, true
+	for i, m := range ms {
+		if m.DataType != "BOOL" || m.Dim > 0 {
+			host = ""
+			continue
+		}
+		if k := strings.ToLower(m.host); k == "" || k != host {
+			ok = ok && k != "" && !taken[k]
+			host, first, next = k, m.host, 0
+			taken[k] = true
+		}
+		ms[i].host = first
+		ok = ok && m.bit >= next
+		next = m.bit + 1
+	}
+	if ok {
+		return
+	}
+	for i := range ms {
+		ms[i].host = ""
+	}
+}
+
 func (lw *lowered) udtMember(typeName string, f st.VarDecl) (udtMember, bool) {
-	m := udtMember{Name: f.Name, Line: f.Pos.Line}
-	if !lw.checkName(f.Name, f.Pos.Line, "") {
+	m := udtMember{Name: f.Name, Key: f.Name, Line: f.Pos.Line}
+	if !lw.checkMemberName(f.Name, f.Pos.Line) {
 		return m, false
 	}
 	te := f.Type
@@ -354,8 +420,8 @@ func sortedKeysUDT(m map[string]*udt) []string {
 func structValue(u *udt, init any, start ir.Value, w func(string, ...any)) {
 	vals, _ := init.(map[string]any)
 	for _, m := range u.Members {
-		v := memberInit(vals, m.Name)
-		sv := fieldStart(start, m.Name)
+		v := memberInit(vals, m.Key)
+		sv := fieldStart(start, m.Key)
 		list, _ := v.([]any)
 		switch {
 		case m.Dim > 0 && m.Struct == nil:
@@ -483,7 +549,7 @@ func (lw *lowered) checkStructInit(name string, u *udt, dim int, init any, line 
 		}
 		good := true
 		for _, m := range u.Members {
-			mv := memberInit(vals, m.Name)
+			mv := memberInit(vals, m.Key)
 			if mv == nil {
 				continue
 			}
@@ -556,84 +622,19 @@ func isComposite(v any) bool {
 	return false
 }
 
-// commentSrc is a library source prepared for trailingComment: its text,
-// the same text with every comment blanked (fbcatalog.StripComments), and
-// the offset each line starts at — computed once per library, not per
-// declaration.
-type commentSrc struct {
-	src, code string
-	starts    []int
-}
-
-func newCommentSrc(src string) *commentSrc {
-	c := &commentSrc{src: src, code: fbcatalog.StripComments(src), starts: []int{0}}
-	for i := 0; i < len(src); i++ {
-		if src[i] == '\n' {
-			c.starts = append(c.starts, i+1)
+// declDescription is the description a program's or block's variable declaration gives
+// its tag: its trailing comment, the same rule as a UDT member's, less what
+// `naut logix import` says there by itself (l5x.DescriptionOf). A comment
+// counts only after the declaration's `;`; a VAR_EXTERNAL one is none. A line
+// that declares several variables has one comment for none of them.
+func (lw *lowered) declDescription(cs *fbcatalog.CommentSrc, vars []ld.VarDecl, v ld.VarDecl) string {
+	if strings.EqualFold(v.Section, "VAR_EXTERNAL") {
+		return "" // the controller tag's description is the tag file's
+	}
+	for _, o := range vars {
+		if o.POU == v.POU && o.Line == v.Line && !strings.EqualFold(o.Name, v.Name) {
+			return ""
 		}
 	}
-	return c
-}
-
-// trailingComment is the comment that follows code on a source line (1-based)
-// — `Mode : DINT; (* the skid's mode *)` — or "" when the line has none.
-// A (* … *) comment may run onto the lines after it (a multi-line
-// description); each of its lines is trimmed, and the lines are joined
-// with "\n". A (* @… *) pragma is not prose and gives "". A comment on a
-// line of its own documents nothing here: it is not trailing.
-func (c *commentSrc) trailingComment(line int) string {
-	if c == nil || line < 1 || line > len(c.starts) {
-		return ""
-	}
-	src, code := c.src, c.code
-	start, end := c.starts[line-1], len(src)
-	if line < len(c.starts) {
-		end = c.starts[line] - 1
-	}
-	open := -1
-	for i := start; i < end; i++ {
-		if src[i] != code[i] {
-			open = i
-			break
-		}
-	}
-	if open < 0 || strings.TrimSpace(code[start:open]) == "" {
-		return ""
-	}
-	var text string
-	if strings.HasPrefix(src[open:], "//") {
-		text = src[open+2 : end]
-	} else {
-		text = closeBlock(src[open:])
-	}
-	text = strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n"))
-	lines := strings.Split(text, "\n")
-	for i := range lines {
-		lines[i] = strings.TrimSpace(lines[i])
-	}
-	text = strings.Join(lines, "\n")
-	if strings.HasPrefix(text, "@") {
-		return ""
-	}
-	return text
-}
-
-// closeBlock is the text inside the (* … *) comment s starts with, nested
-// comments included; an unclosed comment runs to the end of s.
-func closeBlock(s string) string {
-	depth := 0
-	for i := 0; i+1 < len(s); i++ {
-		switch {
-		case s[i] == '(' && s[i+1] == '*':
-			depth++
-			i++
-		case s[i] == '*' && s[i+1] == ')':
-			depth--
-			i++
-			if depth == 0 {
-				return s[2 : i-1]
-			}
-		}
-	}
-	return s[2:]
+	return l5x.DescriptionOf(cs.DeclComment(v.Line))
 }

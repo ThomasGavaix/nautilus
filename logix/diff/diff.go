@@ -77,8 +77,13 @@ type Item struct {
 	// UploadSum and ProjectSum are the fingerprints of the item's two sides,
 	// set by a comparison without values (Options.IgnoreValues) for an item
 	// both sides hold that is no program routine (Fingerprints has those).
-	// "" when nothing can be claimed about a side.
+	// For a module only the project holds, UploadSum is AbsentSum. "" when
+	// nothing can be claimed about a side.
 	UploadSum, ProjectSum string
+	// OlderProjectSum is ProjectSum of an ST Add-On Instruction body as an
+	// older naut wrote it (Piece.Older): what such a naut recorded in a base.
+	// "" when the project's body went out the same then.
+	OlderProjectSum string
 }
 
 // Report is every item compared, in a stable order.
@@ -165,6 +170,9 @@ type Options struct {
 	Extra []Item
 
 	disagree map[string]bool // "kind name" (folded): pieces that carry it differently
+	// older is each ST Add-On Instruction routine's text as the tree writes
+	// it (Piece.Older), by "AOI:Block/Routine" folded.
+	older map[string]string
 	// stubs are the controller tags a PartProgram piece names only as
 	// context (folded): one no piece declares reads REFUSED with
 	// UnrenderedTypes, the piece's cause, never CHANGED.
@@ -218,6 +226,13 @@ func (r *Report) Write(w io.Writer, all bool) {
 	c := r.Counts()
 	fmt.Fprintf(w, "%d items: %d SAME, %d EQUIVALENT-TEXT, %d CHANGED, %d REFUSED, %d NOT-CARRIED\n",
 		len(r.Items), c[Same], c[EquivalentText], c[Changed], c[Refused], c[NotCarried])
+	if n := c[EquivalentText]; n > 0 {
+		tail := ""
+		if r.ExitCode() == ExitSame {
+			tail = ". Exit 0 does not mean nothing to send: naut logix deploy sends a changed comment"
+		}
+		fmt.Fprintf(w, "%s only in text (a comment, spacing or spelling), listed above with what differs%s\n", differOnly(n), tail)
+	}
 	if r.ValuesIgnored {
 		n := fmt.Sprintf("%d tags differ or cannot be compared in their values alone", r.ValuesOnly)
 		if r.ValuesOnly == 1 {
@@ -238,6 +253,13 @@ func (r *Report) Write(w io.Writer, all bool) {
 			fmt.Fprintf(w, "block settings not compared: %s\n", why)
 		}
 	}
+}
+
+func differOnly(n int) string {
+	if n == 1 {
+		return "1 item differs"
+	}
+	return fmt.Sprintf("%d items differ", n)
 }
 
 func countSettings(n int) string {

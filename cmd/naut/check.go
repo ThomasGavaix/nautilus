@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/joyautomation/nautilus/internal/walkroot"
 	"github.com/joyautomation/nautilus/logix/pragma"
 	"io/fs"
 	"maps"
@@ -147,11 +148,14 @@ func runCheckBody(args []string) int {
 			files = append(files, p)
 			continue
 		}
-		err = filepath.WalkDir(p, func(path string, d fs.DirEntry, err error) error {
+		err = walkroot.Dir(p, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
 			if d.IsDir() {
+				if path == p {
+					return nil // the directory named on the command line is checked whatever it is called
+				}
 				// Skip the usual dependency/VCS trees.
 				switch d.Name() {
 				case ".git", "node_modules", "vendor":
@@ -375,6 +379,7 @@ func runCheckBody(args []string) int {
 		return ov
 	}
 	logixQuiet := map[string]map[string]bool{}
+	logixTags := map[string]map[string]writer.ProgramTag{}
 	// The program files the Logix rules read, by project (the directory of
 	// the manifest that governs them, wherever under it they sit), for the
 	// rules that span files (writer.ONSStorageShared); the manifest's name,
@@ -390,6 +395,15 @@ func runCheckBody(args []string) int {
 			logixQuiet[root] = q
 		}
 		return q
+	}
+	logixTagsFor := func(f string) map[string]writer.ProgramTag {
+		root := stproject.ProjectRoot(f)
+		t, ok := logixTags[root]
+		if !ok {
+			t = writerProgramTags(project.LogixProgramTagsFor(f, *manifest))
+			logixTags[root] = t
+		}
+		return t
 	}
 	for _, f := range files {
 		if abs, err := filepath.Abs(f); err == nil {
@@ -658,7 +672,7 @@ func runCheckBody(args []string) int {
 		}
 		// The target's rules run on a file that compiles: the same
 		// lowering `naut logix write` uses, so what passes here writes.
-		if *target == "logix" && checkLogixTarget(f, original, libSources, logixQuietFor(f)) {
+		if *target == "logix" && checkLogixTarget(f, original, libSources, logixQuietFor(f), logixTagsFor(f)) {
 			markBad(f)
 		}
 		if *target == "logix" && stproject.DeclaresProgram(original) {
@@ -793,9 +807,10 @@ func verbatimRungErrors(src string, ve *ld.VerbatimError, libs []string) []*ld.V
 // Allen-Bradley writer (logix/writer) cannot express, in the same
 // gcc-style lines as a compile error. Ladder and ST programs are in the
 // subset; a program in another language is one diagnostic naming the
-// phase that adds it. Returns true when anything was reported. The editor
+// phase that adds it. tags are the project's tags that are a Logix
+// program's own. Returns true when anything was reported. The editor
 // runs the same check (internal/lsp/logix.go); the two must agree.
-func checkLogixTarget(f, source string, libs []string, quiet map[string]bool) bool {
+func checkLogixTarget(f, source string, libs []string, quiet map[string]bool, tags map[string]writer.ProgramTag) bool {
 	// A library, in any language, is checked where a program uses it: the
 	// writer checks the types and blocks a program actually reaches.
 	if !stproject.DeclaresProgram(source) {
@@ -805,7 +820,7 @@ func checkLogixTarget(f, source string, libs []string, quiet map[string]bool) bo
 		emit(Diag{File: f, Sev: sevError, Implicit: true, Prefix: "logix target: ", ID: "logix/language-unsupported", Msg: "only ladder (.ld), structured text (.st) and FBD (.fbd) programs are in the Logix subset; SFC comes later"})
 		return true
 	}
-	diags, warnings, err := writer.CheckProgramWarnings(f, source, libs...)
+	diags, warnings, err := writer.CheckProgramWarnings(f, source, tags, libs...)
 	if err != nil {
 		emit(Diag{File: f, Sev: sevError, Implicit: true, Prefix: "logix target: ", ID: "logix/check-failed", Msg: err.Error()})
 		return true

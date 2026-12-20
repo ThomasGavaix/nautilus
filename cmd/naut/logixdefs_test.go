@@ -13,8 +13,7 @@ import (
 
 // The types and Add-On Instructions no program uses
 // (target.logix.definitions). The upload is a controller with one routine
-// and two used-by-nothing Add-On Instructions, BatchTotal (a lone CPT, which
-// the writer would give back as another instruction) and LevelWatch (built
+// and two used-by-nothing Add-On Instructions, BatchTotal and LevelWatch (built
 // on Scaler, which the program uses), and the types BatchPlan, listed before
 // the StepData it is made of, ShortText, and StepData, whose member constant
 // is a bit of a hidden one and no name nautilus can write.
@@ -252,37 +251,88 @@ func TestLogixUnusedDefinitionThatBecomesUsed(t *testing.T) {
 		t.Errorf("LevelWatch from its source is not the controller's:\n%s", out)
 	}
 
-	proj, up = defsProject(t)
+	proj, up = defsVariant(t, memberMod...)
 	line := filepath.Join(proj, "Line.ld")
-	// BatchPlan's StepData has a member nautilus cannot write (constant_), so
+	// BatchPlan's StepData has a member nautilus cannot write (true_), so
 	// a program that uses BatchTotal is refused by the writer itself.
 	types := filepath.Join(proj, "lib", "logix_types.st")
 	editOnce(t, line, "    Level : REAL;", "    b1    : BatchTotal;\n    p1    : BatchPlan;\n    Level : REAL;")
 	editOnce(t, line, "( Lamp )\n", "( Lamp )\n\n  RUNG r1\n    b1:BatchTotal(Plan := p1)\n")
-	if doc, said, code := writeLine(t, proj); code == 0 || doc != "" || !strings.Contains(said, "constant_") {
+	if doc, said, code := writeLine(t, proj); code == 0 || doc != "" || !strings.Contains(said, "true_: on the controller this would be called TRUE") {
 		t.Errorf("exit %d:\n%s", code, said)
 	}
-	editOnce(t, types, "constant_ : BOOL;", "keep : BOOL;")
-	editOnce(t, filepath.Join(proj, "lib", "BatchTotal.ld"), "/Plan.Steps[0].constant_", "/Plan.Steps[0].keep")
+	editOnce(t, types, "true_ : BOOL;", "keep : BOOL;")
+	editOnce(t, filepath.Join(proj, "lib", "BatchTotal.ld"), "/Plan.Steps[0].true_", "/Plan.Steps[0].keep")
 	// StepData and BatchTotal are edited now, and the project's own go:
 	// BatchPlan was not, and comes out as the controller has it.
 	doc, said, code = writeLine(t, proj)
 	if code != 0 || !strings.Contains(element(t, doc, "StepData"), `Name="keep"`) || !strings.Contains(element(t, doc, "BatchTotal"), "Plan.Steps[0].keep") {
 		t.Errorf("an edited definition a program uses is not the project's (exit %d):\n%s", code, said)
 	}
-	if out, code := diffAll(t, proj, up); code != 1 || !regexp.MustCompile(`CHANGED\s+udt-member StepData.constant\n`).MatchString(out) {
+	if out, code := diffAll(t, proj, up); code != 1 || !regexp.MustCompile(`CHANGED\s+udt-member StepData.true\n`).MatchString(out) {
 		t.Errorf("exit %d, want the edit CHANGED:\n%s", code, out)
 	}
 }
 
-// The same definition, not edited, whose source comes out another way: a
-// lone CPT is written as ADD. Refused by name, and the way round it works.
-func TestLogixUnusedDefinitionUsedButNotFaithful(t *testing.T) {
+// A definition a program starts to use whose source does come out as the
+// controller has it: BatchTotal, with a lone CPT, and StepData, with its BOOLs
+// in a hidden SINT. Both go from their source.
+func TestLogixUnusedDefinitionUsedAndFaithful(t *testing.T) {
 	up := filepath.Join(t.TempDir(), "up.L5X")
-	// constant is the one name in the upload nautilus cannot write.
-	if err := os.WriteFile(up, []byte(strings.ReplaceAll(readText(t, defsUpload), "constant", "keep")), 0o644); err != nil {
+	// The writer states no Constant of an InOut parameter. StepData's member
+	// constant is constant_ in the project, and goes back as it was.
+	raw := strings.NewReplacer(` Constant="false"/>`, "/>").Replace(readText(t, defsUpload))
+	if err := os.WriteFile(up, []byte(raw), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	proj := importOf(t, up)
+	line := filepath.Join(proj, "Line.ld")
+	editOnce(t, line, "    Level : REAL;", "    b1    : BatchTotal;\n    p1    : BatchPlan;\n    Level : REAL;")
+	editOnce(t, line, "( Lamp )\n", "( Lamp )\n\n  RUNG r1\n    b1:BatchTotal(Plan := p1)\n")
+	doc, said, code := writeLine(t, proj)
+	if code != 0 {
+		t.Fatalf("exit %d:\n%s", code, said)
+	}
+	if got, want := element(t, doc, "StepData"), element(t, readText(t, up), "StepData"); got != want {
+		t.Errorf("StepData is written as\n%s\nwant\n%s", got, want)
+	}
+	if got := element(t, doc, "BatchTotal"); !strings.Contains(got, "CPT(Total,Total + 1.0)") || strings.Contains(said, "as the controller had it") {
+		t.Errorf("BatchTotal does not go from its source with its CPT:\n%s\n%s", said, got)
+	}
+	out, _ := diffAll(t, proj, up)
+	for _, want := range []string{"aoi BatchTotal", "routine AOI:BatchTotal/Logic", "udt StepData", "udt-member StepData.constant", `udt-member StepData\.Done`, `udt-member StepData\.ZZZZZZZZZZStepData1`} {
+		if !regexp.MustCompile(`SAME\s+` + want + `\n`).MatchString(out) {
+			t.Errorf("the diff does not have %s SAME:\n%s", want, out)
+		}
+	}
+}
+
+// unfaithful is the upload with two definitions whose source does not come
+// out as the controller has them: an XPY, which the writer gives back as a
+// CPT, and BOOLs in a hidden INT, which no @logix bit states.
+func unfaithful(t *testing.T) string {
+	t.Helper()
+	doc := readText(t, defsUpload)
+	for _, r := range [][2]string{
+		{"CPT(Total,Total + 1.0)", "XPY(Total,1.0,Total)"},
+		{`<Member Name="ZZZZZZZZZZStepData1" DataType="SINT"`, `<Member Name="ZZZZZZZZZZStepData1" DataType="INT"`},
+	} {
+		if !strings.Contains(doc, r[0]) {
+			t.Fatalf("the upload has no %s", r[0])
+		}
+		doc = strings.Replace(doc, r[0], r[1], 1)
+	}
+	up := filepath.Join(t.TempDir(), "up.L5X")
+	if err := os.WriteFile(up, []byte(doc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return up
+}
+
+// The same definition, not edited, whose source comes out another way.
+// Refused by name, and the way round it works.
+func TestLogixUnusedDefinitionUsedButNotFaithful(t *testing.T) {
+	up := unfaithful(t)
 	proj := importOf(t, up)
 	line := filepath.Join(proj, "Line.ld")
 	editOnce(t, line, "    Level : REAL;", "    b1    : BatchTotal;\n    p1    : BatchPlan;\n    Level : REAL;")

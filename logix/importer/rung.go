@@ -1,10 +1,12 @@
 package importer
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -16,6 +18,7 @@ import (
 // parsed is one Logix rung with its term tree.
 type parsed struct {
 	rg    l5x.Rung
+	at    int // its index in the routine
 	terms []l5x.Term
 	drop  bool // folded into another rung, or an empty or NOP rung (keep)
 	// keep is the rung a dropped one still emits where it stood: an
@@ -45,37 +48,78 @@ type routine struct {
 	// onsEdges: the ONSs of the rung being lowered that became edges, in
 	// order, carried or not (carryONS).
 	onsEdges []onsEdge
+	// pulses: the instances of the one-shots of a whole condition the rung
+	// being lowered became, declared once the rung is carried (carryPulse).
+	pulses map[string]bool
+	// onRung and allRung: the rung's own series being lowered (not a branch
+	// leg's), and every instruction that runs on it (carryPulse).
+	onRung, allRung []l5x.Term
 	// enableLimits: the LIMITs of an enable helper's condition, by the call rung they land on.
 	enableLimits map[int][][4]string
 	// realExpr: the CPT being lowered computes in REAL (#782).
 	realExpr bool
-	im       *importer
-	sc       *scope
-	p        *pou
-	rungs    []*parsed
+	// exprTypes: the operands a negative constant in the expression being
+	// lowered takes its type from (constOperand).
+	exprTypes []string
+	im        *importer
+	sc        *scope
+	p         *pou
+	src       *l5x.Routine
+	rungs     []*parsed
 	// edges maps a one-shot's output tag to the edge contact it folds to
 	// (+Name / -Name); the helper rung itself is dropped.
 	edges map[string]string
-	// presetVar maps a timer/counter instance to the variable a MOVE
-	// fed its preset from; the MOVE rung is dropped.
+	// presetVar maps a block rung and the timer/counter instance it runs
+	// (siteKey) to the variable a MOVE ahead of it fed its preset from;
+	// the MOVE rung is dropped.
 	presetVar map[string]string
-	// resetCond maps a counter instance to the condition of the RES
-	// rung that followed its count; the RES rung is dropped.
+	// resetCond maps a block rung and the counter it counts (siteKey) to
+	// the condition of the RES rung that followed the count; the RES rung
+	// is dropped.
 	resetCond map[string]string
-	// resetRung is the index of the folded RES rung per counter.
+	// resetRung is the index of the folded RES rung, by the same key.
 	resetRung map[string]int
-	// presetLit maps an instance to the literal a MOVE ahead of its rung
-	// set its preset to.
+	// presetLit maps a block rung and an instance it runs (siteKey) to
+	// the literal a MOVE ahead of the rung set its preset to.
 	presetLit map[string]int64
-	// moveRungs holds, by instance, the MOVE rungs the pre-pass folded into
-	// a preset: a block rung kept as Logix text or skipped takes them back.
-	moveRungs map[string][]*parsed
+	// folded holds, by the index of the block rung that takes them, the
+	// helper rungs the pre-pass folded into that rung's call: the MOVEs
+	// that set a preset and the RES rungs bound to a reset pin. Each
+	// counts as carried only through that rung: a block rung kept as
+	// Logix text or skipped gives them back, and so does the end of the
+	// routine for any no carried rung took (giveBack).
+	folded map[int][]*parsed
+	// counts: per instance (instKey), what the routine's rungs do with it
+	// (countInstances).
+	counts map[string]*instCounts
+	// passed is the index of the rung the pre-pass is at: it has decided
+	// which rungs ahead of it continue another (chained).
+	passed int
+	// at is the index of the source rung being lowered: the key, with the
+	// instance, of the preset a MOVE ahead of it folded into its call.
+	at int
+	// edgeParts maps an edge of the rung being lowered (+x, ( P y )),
+	// whose storage bit the export names as the writer does, to the rung
+	// part of that name; helperParts maps the output bit of a writer's edge
+	// helper the pre-pass folded to its storage's rung part. The rung's
+	// header names the part when it is not the rung's own (edgeMarker).
+	edgeParts   map[string]string
+	helperParts map[string]string
+	// enParts maps an Add-On Instruction call of the rung being lowered
+	// whose en_ helper the pre-pass folded to the rung part of the
+	// helper's name (pragma.EnRungOf): the header names it when it is not
+	// the rung's own (enMarker).
+	enParts map[string]string
 	// timerReset maps a timer run by TON to the condition of a RES rung on
 	// it: the dialect's TONR Reset pin.
 	timerReset map[string]string
 	// enable maps a rung index to the condition the writer put on an
 	// en_ helper rung ahead of an Add-On Instruction call.
 	enable map[int][]string
+	// enFolded holds the en_ helpers the pre-pass folded into their
+	// call's rung (writersEn), lower-cased: the call's operand for one is
+	// the rung's power. Any other en_ tag is the program's own.
+	enFolded map[string]bool
 	// refs counts operand bases, for the preset fold.
 	refs map[string]int
 	// presetCalc maps a timer/counter instance whose PRE the logic writes
@@ -85,13 +129,17 @@ type routine struct {
 	// instance whose written preset has no such form, with why.
 	presetCalc map[string]string
 	presetBad  map[string]string
-	// presetMs maps a timer to the DINT a MOVE ahead of its rung fed its
-	// preset from, when that DINT is also used elsewhere (so it stays a
-	// DINT): the call binds PT := TO_TIME(v). It is how the writer writes
+	// presetMs maps a block rung and a timer it runs (siteKey) to the DINT
+	// a MOVE ahead of the rung fed its preset from, when that DINT is also
+	// used elsewhere (so it stays a DINT): the call binds PT := TO_TIME(v). It is how the writer writes
 	// a computed preset back (#700).
 	presetMs map[string]string
 	// enableTerms are the en_ helper rung's conditions behind enable.
 	enableTerms map[int][]l5x.Term
+	// enableEdgeParts are the edge parts (edgeParts) the en_ helper rung's
+	// conditions noted, by the index of the call's rung: its header names
+	// them with the call's own edges.
+	enableEdgeParts map[int]map[string]string
 	// elems and instrIdx: where each element of the rung being lowered
 	// came from, for splitSafe (splitguard.go).
 	elems    map[string]elemSrc
@@ -118,9 +166,10 @@ var (
 
 // lowerRoutine imports one ladder routine into p.
 func (im *importer) lowerRoutine(sc *scope, r *l5x.Routine, p *pou) {
-	rt := &routine{im: im, sc: sc, p: p, edges: map[string]string{}, presetVar: map[string]string{}, resetCond: map[string]string{}, resetRung: map[string]int{}, presetLit: map[string]int64{}, timerReset: map[string]string{}, enable: map[int][]string{}, refs: map[string]int{}}
-	for _, rg := range r.Rungs {
-		pr := &parsed{rg: rg}
+	rt := &routine{im: im, sc: sc, p: p, src: r, edges: map[string]string{}, presetVar: map[string]string{}, resetCond: map[string]string{}, resetRung: map[string]int{}, presetLit: map[string]int64{}, timerReset: map[string]string{}, enable: map[int][]string{}, refs: map[string]int{}}
+	p.src, p.sc = r, sc
+	for i, rg := range r.Rungs {
+		pr := &parsed{rg: rg, at: i}
 		terms, err := l5x.ParseRung(rg.Text)
 		if err != nil {
 			rt.skip(pr, "parse", rg.Text)
@@ -136,10 +185,14 @@ func (im *importer) lowerRoutine(sc *scope, r *l5x.Routine, p *pou) {
 		rt.rungs = append(rt.rungs, pr)
 	}
 	p.total = len(r.Rungs)
+	rt.noteHeld()
 	first := len(p.rungs)
-	for _, pr := range rt.rungs {
-		pr.refused = rt.sharedONS(pr.terms)
+	for i, pr := range rt.rungs {
+		if pr.refused = rt.sharedONS(pr.terms); pr.refused == nil {
+			pr.refused = im.refused[rungAt{r, i}]
+		}
 	}
+	rt.counts = rt.countInstances()
 	rt.prepass()
 	rt.scanPresetWrites()
 	for i, pr := range rt.rungs {
@@ -151,9 +204,25 @@ func (im *importer) lowerRoutine(sc *scope, r *l5x.Routine, p *pou) {
 		}
 		rt.lower(i, pr)
 	}
+	// A helper no carried rung took is not carried either.
+	for _, j := range slices.Sorted(maps.Keys(rt.folded)) {
+		rt.giveBack(j, "the block rung it was folded into, rung "+fmt.Sprint(rt.rungs[j].rg.Number)+", is not carried")
+	}
+	rt.dropClashingEdgeRungs(first)
 	rt.keptNames(first)
 	p.complete = p.imported == p.total
-	if !p.complete {
+	if f := im.forced[r]; f != nil && f.quiet {
+		im.proj.Notes = append(im.proj.Notes, Note{Owner: sc.owner, Rung: -1, Reason: "self-check", Why: f.why, Text: f.text})
+	}
+	if f := im.forced[r]; f != nil && !f.quiet {
+		p.complete, p.selfCheck = false, f.why
+		p.header = append(p.header,
+			fmt.Sprintf("Imported from %s by `naut logix import`: %d of %d rungs carried.", sc.owner, p.imported, p.total),
+			"The import's self-check found that the Logix writer would not give it back",
+			"as the controller has it ("+safeComment(f.why)+"); this program is NOT deployable",
+			"until that is rewritten in nautilus.")
+		im.proj.Notes = append(im.proj.Notes, Note{Owner: sc.owner, Rung: -1, Reason: "self-check", Why: f.why, Text: f.text})
+	} else if !p.complete {
 		p.header = append(p.header,
 			fmt.Sprintf("Imported from %s by `naut logix import`: %d of %d rungs carried.", sc.owner, p.imported, p.total),
 			"The rest are kept below as comments; this program is NOT deployable",
@@ -234,6 +303,7 @@ func (rt *routine) skipWhy(pr *parsed, reason, why, text string) {
 		label = reason + ": " + why
 	}
 	rt.p.rungs = append(rt.p.rungs, outRung{Lines: lines, Skipped: label, Body: strings.TrimSpace(text)})
+	rt.p.markSource(pr.at, false)
 	rt.im.proj.Notes = append(rt.im.proj.Notes, Note{Owner: rt.sc.owner, Rung: pr.rg.Number, Reason: reason, Why: why, Text: strings.TrimSpace(text)})
 }
 
@@ -268,6 +338,7 @@ func (rt *routine) skipNotKept(pr *parsed, reason, why, whyNot string) {
 // is newly carried (a helper the pre-pass folded already is).
 func (rt *routine) keepVerbatim(pr *parsed, v ld.Verbatim, reason, why string, count bool) {
 	rt.p.rungs = append(rt.p.rungs, outRung{Name: fmt.Sprintf("r%d", pr.rg.Number), Comment: v.Pragma()})
+	rt.p.markSource(pr.at, true)
 	if count {
 		rt.p.imported++
 	}
@@ -355,6 +426,7 @@ func instrIs(t l5x.Term, mnemonics ...string) *l5x.Instr {
 
 func (rt *routine) prepass() {
 	for i, pr := range rt.rungs {
+		rt.passed = i
 		if pr.drop || pr.refused != nil {
 			continue
 		}
@@ -386,6 +458,12 @@ func (rt *routine) prepass() {
 					}
 					rt.edges[strings.ToLower(os.Args[1])] = sign + x.Args[0]
 					rt.edges["st:"+strings.ToLower(os.Args[0])] = ""
+					if part, ok := rt.edgePart(os.Mnemonic, os.Args[0], x.Args[0]); ok {
+						if rt.helperParts == nil {
+							rt.helperParts = map[string]string{}
+						}
+						rt.helperParts[strings.ToLower(os.Args[1])] = part
+					}
 					pr.drop = true
 					rt.p.imported++
 					continue
@@ -394,15 +472,18 @@ func (rt *routine) prepass() {
 		}
 		// MOVE(500,inst.PRE) ahead of the block's rung: the writer's preset
 		// for an element of a variable-indexed array. It is the literal
-		// PT := / PV :=.
+		// PT := / PV :=. Only there: the writer gives the literal preset of
+		// any other instance back in the tag's data, not as a MOVE, so that
+		// MOVE stays a rung that sets the instance's preset variable
+		// (scanPresetWrites), which the writer gives back as it was.
 		if len(terms) == 1 {
 			if mv := instrIs(terms[0], "MOVE", "MOV"); mv != nil && len(mv.Args) == 2 && strings.HasSuffix(strings.ToUpper(mv.Args[1]), ".PRE") && numLit.MatchString(mv.Args[0]) {
 				inst := mv.Args[1][:len(mv.Args[1])-4]
-				if blk := rt.blockRungAfter(i, inst); blk != "" {
+				if blk, j := rt.blockRungAfter(i, inst); blk != "" && rt.reasserted(inst) && rt.presetFoldable(i, j, inst) {
 					var n int64
 					fmt.Sscan(mv.Args[0], &n)
-					rt.presetLit[strings.ToLower(inst)] = n
-					rt.foldMove(pr, inst)
+					rt.presetLit[siteKey(j, inst)] = n
+					rt.foldInto(j, pr)
 					pr.drop = true
 					rt.p.imported++
 					continue
@@ -413,7 +494,7 @@ func (rt *routine) prepass() {
 		if len(terms) == 1 {
 			if mv := instrIs(terms[0], "MOVE", "MOV"); mv != nil && len(mv.Args) == 2 && strings.HasSuffix(strings.ToUpper(mv.Args[1]), ".PRE") && isPlainRef(mv.Args[0]) {
 				inst := mv.Args[1][:len(mv.Args[1])-4]
-				if blk := rt.blockRungAfter(i, inst); blk != "" {
+				if blk, j := rt.blockRungAfter(i, inst); blk != "" && rt.presetFoldable(i, j, inst) {
 					v := rt.sc.lookup(mv.Args[0])
 					f := rt.sc.lookup(baseOf(inst))
 					if v != nil && f != nil && v.tag != nil && v.dims == "" {
@@ -428,8 +509,8 @@ func (rt *routine) prepass() {
 							ok = vt == "DINT" || vt == "INT" || vt == "SINT"
 						}
 						if ok && inst == baseOf(inst) {
-							rt.presetVar[strings.ToLower(inst)] = mv.Args[0]
-							rt.foldMove(pr, inst)
+							rt.presetVar[siteKey(j, inst)] = mv.Args[0]
+							rt.foldInto(j, pr)
 							pr.drop = true
 							rt.p.imported++
 							continue
@@ -441,8 +522,8 @@ func (rt *routine) prepass() {
 							if rt.presetMs == nil {
 								rt.presetMs = map[string]string{}
 							}
-							rt.presetMs[strings.ToLower(inst)] = mv.Args[0]
-							rt.foldMove(pr, inst)
+							rt.presetMs[siteKey(j, inst)] = mv.Args[0]
+							rt.foldInto(j, pr)
 							pr.drop = true
 							rt.p.imported++
 							continue
@@ -452,29 +533,54 @@ func (rt *routine) prepass() {
 			}
 		}
 		// <cond>RES(c) after the rung that counts c: the CTU's R pin.
+		// A reset pin is one reset at one call, so only the one RES of an
+		// instance one block rung runs folds: two resets would come back
+		// as one, and one reset bound to two calls as two (resetOnce).
+		// Or each count has a RES of its own right behind it, which binds
+		// to that call (resetsPaired).
 		if n := len(terms); n >= 2 {
 			if res := instrIs(terms[n-1], "RES"); res != nil && len(res.Args) == 1 {
 				c := strings.ToLower(res.Args[0])
 				if f := rt.sc.lookup(res.Args[0]); f != nil && strings.EqualFold(f.dtype, "COUNTER") && rt.countRungBefore(i, c) {
 					if cond, ok := rt.boolCond(terms[:n-1]); ok {
-						rt.resetCond[c] = cond
-						rt.resetRung[c] = i
+						if why := rt.resetOnce(res.Args[0]); why != "" && !rt.resetsPaired(res.Args[0]) {
+							pr.refused = refuse("RES", "%s", why)
+							continue
+						}
+						j := rt.countRungAt(i, c)
+						if j < 0 {
+							continue // its CTU rung keeps its Logix text: so does the RES (lower)
+						}
+						if why := rt.resetAfter(j, i, res.Args[0]); why != "" {
+							pr.refused = refuse("RES", "%s", why)
+							continue
+						}
+						rt.resetCond[siteKey(j, c)] = cond
+						rt.resetRung[siteKey(j, c)] = i
+						rt.foldInto(j, pr)
 						pr.drop = true
 						rt.p.imported++
 						continue
 					}
 				}
-				// <cond>RES(t) on a timer the routine runs with TON: the
-				// logix dialect's TONR, Reset := cond. (A TON's rung-in
-				// dropping already resets it; RES is the extra reset.)
+				// <cond>RES(t) right ahead of the rung that runs t with
+				// TON, where the writer puts it: the logix dialect's TONR,
+				// Reset := cond, which resets at the call, ahead of the
+				// timing. (A TON's rung-in dropping already resets it; RES
+				// is the extra reset.) A RES after the TON stays: other
+				// rungs read the timer between the two.
 				if f := rt.sc.lookup(baseOf(res.Args[0])); f != nil && strings.EqualFold(f.dtype, "TIMER") && rt.timerRunBy(res.Args[0]) == "TON" {
 					if cond, ok := rt.boolCond(terms[:n-1]); ok {
-						key := strings.ToLower(res.Args[0])
-						if prev, dup := rt.timerReset[key]; dup {
-							rt.timerReset[key] = "OR(" + prev + ", " + cond + ")"
-						} else {
-							rt.timerReset[key] = cond
+						why := rt.resetOnce(res.Args[0])
+						if why == "" && !rt.headsTON(i+1, res.Args[0]) {
+							why = rt.resetAway(i, res.Args[0])
 						}
+						if why != "" {
+							pr.refused = refuse("RES", "%s", why)
+							continue
+						}
+						rt.timerReset[strings.ToLower(res.Args[0])] = cond
+						rt.foldInto(rt.blockRung(res.Args[0]), pr)
 						pr.drop = true
 						rt.p.imported++
 						continue
@@ -484,8 +590,10 @@ func (rt *routine) prepass() {
 		}
 		// <cond>OTE(en_x) ahead of a call that takes en_x: the writer's
 		// enable helper for an Add-On Instruction with a rung condition.
+		// Only the writer's (writersEn): any other is a tag of the
+		// program's, its coil rung and the call's operand kept as they are.
 		if n := len(terms); n >= 2 && i+1 < len(rt.rungs) {
-			if ote := instrIs(terms[n-1], "OTE"); ote != nil && len(ote.Args) == 1 && genEn.MatchString(ote.Args[0]) {
+			if ote := instrIs(terms[n-1], "OTE"); ote != nil && len(ote.Args) == 1 && genEn.MatchString(ote.Args[0]) && rt.writersEn(i, ote.Args[0]) {
 				next := rt.rungs[i+1]
 				if len(next.terms) > 0 && next.terms[0].Instr != nil && rt.im.aois[strings.ToLower(next.terms[0].Instr.Mnemonic)] != nil {
 					uses := false
@@ -496,7 +604,18 @@ func (rt *routine) prepass() {
 					}
 					if uses {
 						rt.limits = nil
-						if cond, err := rt.series([][]l5x.Term{terms[:n-1]}, false, true); err == nil {
+						kept := rt.edgeParts
+						rt.edgeParts = map[string]string{}
+						cond, err := rt.series([][]l5x.Term{terms[:n-1]}, false, true)
+						noted := rt.edgeParts
+						rt.edgeParts = kept
+						if err == nil {
+							if len(noted) > 0 {
+								if rt.enableEdgeParts == nil {
+									rt.enableEdgeParts = map[int]map[string]string{}
+								}
+								rt.enableEdgeParts[i+1] = noted
+							}
 							rt.enable[i+1] = cond
 							// a LIMIT in the helper's condition is named on the call's rung
 							if rt.enableLimits == nil {
@@ -508,6 +627,10 @@ func (rt *routine) prepass() {
 							}
 							rt.enableTerms[i+1] = terms[:n-1]
 							rt.edges["st:"+strings.ToLower(ote.Args[0])] = ""
+							if rt.enFolded == nil {
+								rt.enFolded = map[string]bool{}
+							}
+							rt.enFolded[strings.ToLower(ote.Args[0])] = true
 							pr.drop = true
 							rt.p.imported++
 							continue
@@ -522,8 +645,8 @@ func (rt *routine) prepass() {
 			inst := x.Args[0][:len(x.Args[0])-3]
 			for j := i - 1; j >= 0 && j >= i-2; j-- {
 				prev := rt.rungs[j]
-				if prev.drop {
-					continue
+				if prev.drop && prev.keep == nil {
+					continue // a helper folded away; an empty rung kept between would come back elsewhere
 				}
 				if n := len(prev.terms); n > 0 {
 					if blk := instrIs(prev.terms[n-1], "TOF", "CTU"); blk != nil && len(blk.Args) > 0 && strings.EqualFold(blk.Args[0], inst) {
@@ -542,54 +665,140 @@ func (rt *routine) prepass() {
 			rt.p.imported++
 		}
 	}
+	rt.passed = len(rt.rungs)
+}
+
+// writersEn says h, the coil of rung i, is the enable helper the Logix
+// writer makes for the call that starts rung i+1, and nothing else names
+// it: its name has the writer's shape for the call's instance as the
+// import names it (pragma.EnRungOf), the export names it nowhere but in
+// the coil and the call's operand, in all of its scope (usesFor: the
+// program's routines of every language, pending test edits, alias
+// targets), and nothing in the routine jumps or turns a zone of rungs off,
+// so the helper is written each scan right before the call reads it. Its
+// tag is declared as the writer declares one (writersDecl) and its rung
+// has no comment, which the writer never writes there: a fold would drop
+// either. When in doubt it is not. A contact on it, even the one the
+// writer continues a call with no BOOL output from, makes it a tag of the
+// program's: the rung then comes back as it is, the contact a contact.
+func (rt *routine) writersEn(i int, h string) bool {
+	next := rt.rungs[i+1]
+	if rt.src == nil || len(next.terms) == 0 || next.terms[0].Instr == nil {
+		return false
+	}
+	call := next.terms[0].Instr
+	if rt.im.aois[strings.ToLower(call.Mnemonic)] == nil || len(call.Args) == 0 {
+		return false
+	}
+	if strings.TrimSpace(rt.rungs[i].rg.Comment) != "" {
+		return false
+	}
+	if hf := rt.sc.lookup(h); hf == nil || hf.tag == nil || !writersDecl(hf.tag, rt.im.aois[strings.ToLower(hf.tag.Scope)] != nil) {
+		return false
+	}
+	// the instance as nautilus will name it, which the writer names the
+	// helper after: a moved or promoted one that changes name keeps the
+	// helper a tag
+	f := rt.sc.lookup(call.Args[0])
+	if f == nil {
+		return false
+	}
+	if _, ok := pragma.EnRungOf(h, rt.im.instanceName(f)); !ok {
+		return false
+	}
+	for _, rg := range rt.src.Rungs {
+		if jumpRe.MatchString(rg.Text) {
+			return false
+		}
+	}
+	// the coil and the call's operand (the caller has seen it there) are
+	// two of them
+	return rt.im.usesFor(rt.src)(h) == 2
+}
+
+// writersDecl says t is declared as the Logix writer declares a tag it
+// makes (genTagMarked, which names the program always): a base BOOL of the
+// program, read and written from outside, or a local of the block
+// (inBlock), hidden from outside; not constant, with no description and no
+// operand comment. A tag declared otherwise says something the project
+// would not carry once its coil rung is folded. Its value is not looked
+// at: an upload has the bit as the plant left it, and the helper is written
+// each scan right before the call reads it.
+func writersDecl(t *l5x.Tag, inBlock bool) bool {
+	if t == nil || t.Scope == "" || t.Constant || t.Description != "" || len(t.Comments) > 0 || t.Dimensions != "" {
+		return false
+	}
+	if !strings.EqualFold(t.DataType, "BOOL") || t.TagType != "" && !strings.EqualFold(t.TagType, "Base") {
+		return false
+	}
+	access := "Read/Write"
+	if inBlock {
+		access = "None"
+	}
+	return t.ExternalAccess == "" || strings.EqualFold(t.ExternalAccess, access)
+}
+
+// enHelperFolded says a is an en_ helper the pre-pass folded (enFolded).
+func (rt *routine) enHelperFolded(a string) bool {
+	return rt.enFolded[strings.ToLower(strings.TrimSpace(a))]
 }
 
 func isPlainRef(s string) bool {
 	return s != "" && !strings.ContainsAny(s, ".[:?") && !numLit.MatchString(s)
 }
 
+// presetMoves counts the MOVE rungs of v onto the preset of a plain timer
+// that fold into the call of its block, as the pre-pass folds them: v
+// becomes a TIME only when those are all it feeds.
 func (rt *routine) presetMoves(v string) int {
 	n := 0
-	for _, pr := range rt.rungs {
-		if len(pr.terms) == 1 {
-			if mv := instrIs(pr.terms[0], "MOVE", "MOV"); mv != nil && len(mv.Args) == 2 && strings.EqualFold(mv.Args[0], v) && strings.HasSuffix(strings.ToUpper(mv.Args[1]), ".PRE") {
-				n++
-			}
+	for k, pr := range rt.rungs {
+		if len(pr.terms) != 1 {
+			continue
+		}
+		mv := instrIs(pr.terms[0], "MOVE", "MOV")
+		if mv == nil || len(mv.Args) != 2 || !strings.EqualFold(mv.Args[0], v) || !strings.HasSuffix(strings.ToUpper(mv.Args[1]), ".PRE") {
+			continue
+		}
+		inst := mv.Args[1][:len(mv.Args[1])-4]
+		if f := rt.sc.lookup(inst); f == nil || !strings.EqualFold(f.dtype, "TIMER") || inst != baseOf(inst) {
+			continue
+		}
+		if blk, j := rt.blockRungAfter(k, inst); blk != "" && rt.presetFoldable(k, j, inst) {
+			n++
 		}
 	}
 	return n
 }
 
-// foldMove records that MOVE rung pr was folded into inst's preset.
-func (rt *routine) foldMove(pr *parsed, inst string) {
-	if rt.moveRungs == nil {
-		rt.moveRungs = map[string][]*parsed{}
+// foldInto records that helper rung pr was folded into the call on block
+// rung j.
+func (rt *routine) foldInto(j int, pr *parsed) {
+	if rt.folded == nil {
+		rt.folded = map[int][]*parsed{}
 	}
-	k := strings.ToLower(inst)
-	rt.moveRungs[k] = append(rt.moveRungs[k], pr)
+	rt.folded[j] = append(rt.folded[j], pr)
 }
 
-// returnMoves gives back, ahead of block rung pr, the MOVE rungs folded
-// into the presets of the instances it runs: a rung kept as Logix text or
-// skipped carries no preset, so the MOVE would vanish from the import.
-func (rt *routine) returnMoves(pr *parsed) {
-	walkTerms(pr.terms, func(in *l5x.Instr) {
-		if !blockInstr[strings.ToUpper(in.Mnemonic)] || len(in.Args) == 0 {
-			return
+// giveBack gives back the helper rungs folded into block rung j, which is
+// not carried as ladder: kept as Logix text or skipped, it carries no
+// preset or reset, so they would vanish from the import.
+func (rt *routine) giveBack(j int, why string) {
+	for _, h := range rt.folded[j] {
+		rt.p.imported--
+		reason := "preset-move"
+		if len(h.terms) > 0 && instrIs(h.terms[len(h.terms)-1], "RES") != nil {
+			reason = "RES"
 		}
-		k := strings.ToLower(in.Args[0])
-		for _, mv := range rt.moveRungs[k] {
-			rt.p.imported--
-			rt.keepOrSkip(mv, "preset-move", "the block rung it presets, rung "+fmt.Sprint(pr.rg.Number)+", is kept as Logix text or skipped")
-		}
-		delete(rt.moveRungs, k)
-	})
+		rt.keepOrSkip(h, reason, why)
+	}
+	delete(rt.folded, j)
 }
 
 // blockRungAfter finds the block instruction that owns inst in the next
 // few rungs (the writer puts the MOVE directly ahead; a person may put a
-// comment rung between).
-func (rt *routine) blockRungAfter(i int, inst string) string {
+// comment rung between), and the rung's index.
+func (rt *routine) blockRungAfter(i int, inst string) (string, int) {
 	for j := i + 1; j < len(rt.rungs) && j <= i+3; j++ {
 		if rt.rungs[j].refused != nil {
 			continue // kept as Logix text: it takes no preset from the MOVE
@@ -601,10 +810,280 @@ func (rt *routine) blockRungAfter(i int, inst string) string {
 			}
 		})
 		if found != "" {
-			return found
+			return found, j
+		}
+	}
+	return "", -1
+}
+
+// instCounts is what a routine's rungs do with one timer or counter
+// instance: the block instructions that run it, the RES that reset it, and
+// the instructions that write its preset.
+type instCounts struct{ blocks, resets, presets int }
+
+// instKey names an instance as an operand writes it: lower case, without
+// spaces.
+func instKey(inst string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(inst), " ", ""))
+}
+
+// siteKey names the preset a MOVE folded into: the block rung that takes
+// it and the instance.
+func siteKey(j int, inst string) string { return fmt.Sprintf("%d:%s", j, instKey(inst)) }
+
+func (rt *routine) countInstances() map[string]*instCounts {
+	n := map[string]*instCounts{}
+	at := func(inst string) *instCounts {
+		k := instKey(inst)
+		if n[k] == nil {
+			n[k] = &instCounts{}
+		}
+		return n[k]
+	}
+	for _, pr := range rt.rungs {
+		walkTerms(pr.terms, func(in *l5x.Instr) {
+			m := strings.ToUpper(in.Mnemonic)
+			switch {
+			case len(in.Args) == 0:
+			case blockInstr[m]:
+				at(in.Args[0]).blocks++
+			case m == "RES":
+				at(in.Args[0]).resets++
+			case assignInstr[m]:
+				if inst, ok := presetOperand(presetDest(in)); ok {
+					at(inst).presets++
+				}
+			}
+		})
+	}
+	return n
+}
+
+func (rt *routine) count(inst string) instCounts {
+	if c := rt.counts[instKey(inst)]; c != nil {
+		return *c
+	}
+	return instCounts{}
+}
+
+// resetOnce is why a RES on inst cannot be bound to the reset pin of its
+// block's call, or "": it must be the one RES on inst, and one block rung
+// must run inst.
+func (rt *routine) resetOnce(inst string) string {
+	c := rt.count(inst)
+	switch {
+	case c.resets > 1:
+		return fmt.Sprintf("%d RES on %s in this routine (nautilus binds one reset to the call of its block)", c.resets, inst)
+	case c.blocks > 1:
+		return fmt.Sprintf("a reset of %s, which %d block instructions in this routine run (nautilus binds a reset to one call)", inst, c.blocks)
+	}
+	return ""
+}
+
+// resetsPaired reports whether every count of counter c is a CTU rung
+// with a RES of c of its own after it, where resetAfter has the writer put
+// that rung's reset, and no other block or RES names c: each reset then
+// binds to its own call, where the writer gives it back.
+func (rt *routine) resetsPaired(c string) bool {
+	n, paired := rt.count(c), map[int]bool{}
+	for k := range rt.rungs {
+		if !rt.resetOf(k, c) {
+			continue
+		}
+		j := rt.countRungAt(k, c)
+		if j < 0 || rt.resetAfter(j, k, c) != "" {
+			return false
+		}
+		paired[j] = true
+	}
+	return n.resets == n.blocks && len(paired) == n.resets
+}
+
+// presetFoldable reports whether the MOVE onto inst.PRE on rung i can be
+// the preset of the call on block rung j. The writer puts that MOVE right
+// ahead of the rung the call is on, or of the rung that rung continues:
+// only that rung, right ahead of j, and the reset of a TONR, which the
+// writer puts after the MOVE, may stand between (even an empty rung would
+// come back elsewhere). An
+// element of an array run at a computed index has its preset set so ahead
+// of each call. Any other instance keeps its preset from one call to the
+// next on the controller: the MOVE folds only when it is the one write of
+// the preset and j the one block rung on it; otherwise every write stays a
+// rung, and the call runs on the variable they write (scanPresetWrites).
+func (rt *routine) presetFoldable(i, j int, inst string) bool {
+	for k := i + 1; k < j; k++ {
+		if !(k == j-1 && rt.contOf(j, k)) && !rt.resetOf(k, inst) {
+			return false
+		}
+	}
+	for h := j - 1; h >= j-2 && h >= 0; h-- {
+		if h < i && rt.contOf(j, h) {
+			return false // j continues a rung ahead of the MOVE: the writer puts the MOVE ahead of that rung
+		}
+	}
+	if !rt.reasserted(inst) {
+		c := rt.count(inst)
+		return c.presets == 1 && c.blocks == 1
+	}
+	return true
+}
+
+// resetOf reports whether rung k is <cond>RES(inst).
+func (rt *routine) resetOf(k int, inst string) bool {
+	t := rt.rungs[k].terms
+	if len(t) < 2 {
+		return false
+	}
+	res := instrIs(t[len(t)-1], "RES")
+	return res != nil && len(res.Args) == 1 && instKey(res.Args[0]) == instKey(inst)
+}
+
+// resetAfter is why the RES of counter c on rung i is not where the writer
+// writes the reset of the CTU on rung j, or "": right after the CTU's rung
+// and the rungs that continue it (XIC(c.DN)…), ahead of a capture of its
+// done bit (XIC(c.DN)OTE(x), which the import binds as Q => x), and the
+// CTU ends its rung (the writer splits off what follows it, after the
+// reset).
+func (rt *routine) resetAfter(j, i int, c string) string {
+	if t := rt.rungs[j].terms; len(t) == 0 || instrIs(t[len(t)-1], "CTU") == nil {
+		return fmt.Sprintf("the CTU of counter %s on rung %d is not the last instruction of its rung: nautilus would write the rest of that rung as a rung of its own, after the reset", c, rt.rungs[j].rg.Number)
+	}
+	for k := j + 1; k < i; k++ {
+		if !rt.contOf(k, k-1) {
+			return fmt.Sprintf("the reset of counter %s is not right after its CTU on rung %d and the rungs that continue it, where nautilus would write it: other rungs would see the counter at another point of the scan", c, rt.rungs[j].rg.Number)
+		}
+		if rt.endsRoutine(k) {
+			return fmt.Sprintf("the reset of counter %s comes after rung %d, which ends the routine (TND) once the counter is done, so on the controller the reset does not run then, where nautilus's R pin would: the reset is not carried", c, rt.rungs[k].rg.Number)
+		}
+	}
+	if i+1 < len(rt.rungs) && rt.contOf(i+1, i-1) {
+		if t := rt.rungs[i+1].terms; !rt.endsRoutine(i+1) && (len(t) != 2 || instrIs(t[1], "OTE") == nil) {
+			return fmt.Sprintf("the reset of counter %s comes before a rung that continues its CTU on rung %d, and nautilus would write it after that rung: other rungs would see the counter at another point of the scan", c, rt.rungs[j].rg.Number)
 		}
 	}
 	return ""
+}
+
+// headsTON reports whether rung h is the rung the writer writes the TON
+// of t on: it runs the TON itself, and continues no rung, or the rung
+// right after it continues h and runs the TON. The writer puts a TONR's
+// reset rung right ahead of that rung.
+func (rt *routine) headsTON(h int, t string) bool {
+	if rt.runsAt(h, "TON", t) {
+		return h < 2 || !rt.contOf(h, h-2)
+	}
+	return rt.runsAt(h+1, "TON", t) && rt.contOf(h+1, h)
+}
+
+// contOf reports whether rung j has the shape of the writer's continuation
+// of rung h (XIC(inst.DN)… after the rung a TOF or CTU on inst ends), one
+// that folds into h's call. The import folds one level: where h itself
+// continues a rung ahead of it, h is folded into that rung's call and j
+// stays a rung of its own, so h counts as a head of its own.
+func (rt *routine) contOf(j, h int) bool {
+	return rt.contShape(j, h) && !rt.chained(h)
+}
+
+// chained reports whether rung h continues a rung ahead of it: as the
+// pre-pass found, for a rung it has passed; else by shape, as if a helper
+// rung between were folded away (where the helper being asked about is
+// that rung, folding it would make h a continuation).
+func (rt *routine) chained(h int) bool {
+	if h < rt.passed {
+		return rt.rungs[h].cont != nil
+	}
+	return rt.contShape(h, h-1) || rt.contShape(h, h-2)
+}
+
+// contShape reports whether rung j reads the done bit of the TOF or CTU
+// rung h ends with, as its first instruction.
+func (rt *routine) contShape(j, h int) bool {
+	if h < 0 || j >= len(rt.rungs) {
+		return false
+	}
+	terms, prev := rt.rungs[j].terms, rt.rungs[h].terms
+	if len(terms) < 2 || len(prev) == 0 {
+		return false
+	}
+	x := instrIs(terms[0], "XIC")
+	blk := instrIs(prev[len(prev)-1], "TOF", "CTU")
+	return x != nil && blk != nil && len(x.Args) == 1 && len(blk.Args) > 0 && strings.EqualFold(x.Args[0], blk.Args[0]+".DN")
+}
+
+// blockRung is the index of the one rung that runs inst with a block
+// instruction.
+func (rt *routine) blockRung(inst string) int {
+	for j, pr := range rt.rungs {
+		found := false
+		walkTerms(pr.terms, func(in *l5x.Instr) {
+			found = found || blockInstr[strings.ToUpper(in.Mnemonic)] && len(in.Args) > 0 && instKey(in.Args[0]) == instKey(inst)
+		})
+		if found {
+			return j
+		}
+	}
+	return -1
+}
+
+// resetAway is why the RES of timer t on rung i, which is not right ahead
+// of its TON, is not folded into a TONR: the writer puts the reset of a
+// TONR on the rung right ahead of the timer's, so other rungs would see
+// the timer at another point of the scan.
+func (rt *routine) resetAway(i int, t string) string {
+	for j, pr := range rt.rungs {
+		if !rt.runsAt(j, "TON", t) {
+			continue
+		}
+		if j < i {
+			return fmt.Sprintf("the reset of timer %s comes after its TON on rung %d, and nautilus would write it ahead of that rung: other rungs would see the timer at another point of the scan", t, pr.rg.Number)
+		}
+		return fmt.Sprintf("the reset of timer %s is not on the rung right ahead of its TON on rung %d, and nautilus would write it there: other rungs would see the timer at another point of the scan", t, pr.rg.Number)
+	}
+	return fmt.Sprintf("the reset of timer %s, whose TON rung is not carried", t)
+}
+
+// reasserted reports whether inst is an element of an array of blocks the
+// routine runs at a computed index (Ts[i]): the writer sets the preset of
+// each call on such an array with a MOVE right ahead of it, the element's
+// preset being shared by every call that may land on it.
+func (rt *routine) reasserted(inst string) bool {
+	base := baseOf(inst)
+	if inst == base {
+		return false
+	}
+	computed := false
+	for _, pr := range rt.rungs {
+		walkTerms(pr.terms, func(in *l5x.Instr) {
+			if blockInstr[strings.ToUpper(in.Mnemonic)] && len(in.Args) > 0 && strings.EqualFold(baseOf(in.Args[0]), base) {
+				f := rt.sc.lookup(base)
+				computed = computed || f != nil && !presetInst(strings.ReplaceAll(in.Args[0], " ", ""), f)
+			}
+		})
+	}
+	return computed
+}
+
+// runsAt reports whether rung j runs inst with block instruction m.
+func (rt *routine) runsAt(j int, m, inst string) bool {
+	if j >= len(rt.rungs) || rt.rungs[j].refused != nil {
+		return false
+	}
+	found := false
+	walkTerms(rt.rungs[j].terms, func(in *l5x.Instr) {
+		found = found || strings.EqualFold(in.Mnemonic, m) && len(in.Args) > 0 && instKey(in.Args[0]) == instKey(inst)
+	})
+	return found
+}
+
+// countRungAt is the index of the rung within the three before i that
+// counts c with CTU (countRungBefore found it).
+func (rt *routine) countRungAt(i int, c string) int {
+	for j := i - 1; j >= 0 && j >= i-3; j-- {
+		if rt.runsAt(j, "CTU", c) {
+			return j
+		}
+	}
+	return -1
 }
 
 // countRungBefore reports whether the CTU that counts c sits within the
@@ -688,9 +1167,16 @@ func (rt *routine) lower(i int, pr *parsed) {
 		rt.keepCallOrSkip(i, pr, pr.refused.reason, pr.refused.text)
 		return
 	}
+	rt.at = i
 	rt.placed = nil
 	rt.limits = rt.enableLimits[i]
 	rt.oneShots, rt.onsEdges = nil, nil
+	rt.edgeParts, rt.enParts = maps.Clone(rt.enableEdgeParts[i]), map[string]string{}
+	if rt.edgeParts == nil {
+		rt.edgeParts = map[string]string{}
+	}
+	rt.pulses = map[string]bool{}
+	rt.onRung, rt.allRung = pr.terms, slices.Concat(rt.enableTerms[i], pr.terms)
 	rt.elems, rt.instrIdx = map[string]elemSrc{}, map[*l5x.Instr]int{}
 	// The en_ helper rung's conditions ran ahead of this rung.
 	en := termInstrs(rt.enableTerms[i])
@@ -703,6 +1189,9 @@ func (rt *routine) lower(i int, pr *parsed) {
 	bodies, err := rt.split(pr.terms, rt.enable[i])
 	if err == nil {
 		err = rt.splitSafe(bodies)
+	}
+	if err == nil && rt.pulsed() {
+		err = rt.pulseBack(bodies, pr.rg.Text)
 	}
 	if err != nil {
 		// What its lowering left behind goes first (#1883): kept as Logix
@@ -717,9 +1206,16 @@ func (rt *routine) lower(i int, pr *parsed) {
 		rt.skip(pr, "empty", pr.rg.Text)
 		return
 	}
+	// The block rung took the presets and resets folded into it.
+	took := rt.folded[i]
+	delete(rt.folded, i)
 	header, lines := rungComment(pr.rg.Comment)
 	// A continuation rung (XIC(inst.DN) after the block's rung) folds in:
 	// its rest, on the block's rung, with power from Q.
+	last, ran := i, pr.terms // the last rung folded in, and what they all run
+	made := lowered{{[]rungAt{{rt.src, i}}, ladderOf(pr, bodies)}}
+	apart := map[int]bool{} // continuations that did not fold in
+	defer func() { rt.misplacedBy(i, took, apart) }()
 	for j, next := range rt.rungs {
 		if next.cont != pr || next.drop {
 			continue
@@ -734,12 +1230,13 @@ func (rt *routine) lower(i int, pr *parsed) {
 			if ote := instrIs(next.terms[1], "OTE"); ote != nil && len(ote.Args) == 1 {
 				inst := strings.ToLower(next.terms[0].Instr.Args[0])
 				inst = inst[:len(inst)-3]
-				if k, folded := rt.resetRung[inst]; folded && k < j && k > i {
+				if k, folded := rt.resetRung[siteKey(i, inst)]; folded && k < j && k > i {
 					if target, err := rt.ref(ote.Args[0], ""); err == nil {
 						blk := bodies[0][len(bodies[0])-1]
 						bodies[0][len(bodies[0])-1] = strings.TrimSuffix(blk, ")") + ", Q => " + target + ")"
 						next.drop = true
 						rt.p.imported++
+						made = append(made, fold{[]rungAt{{rt.src, j}}, ladderOf(pr, bodies)})
 						break
 					}
 				}
@@ -747,6 +1244,8 @@ func (rt *routine) lower(i int, pr *parsed) {
 		}
 		rt.indexInstrs(next.terms)
 		undo := rt.mark()
+		rt.at = j
+		rt.onRung, rt.allRung = next.terms[1:], slices.Concat(rt.enableTerms[i], ran, next.terms)
 		more, err := rt.split(next.terms[1:], bodies[0])
 		if err == errSplit {
 			// The block's rung keeps a coil in place, and the rest would
@@ -757,13 +1256,20 @@ func (rt *routine) lower(i int, pr *parsed) {
 		if err == nil {
 			err = rt.splitSafe(more)
 		}
+		if err == nil && rt.pulsed() {
+			err = rt.pulseBack(more, next.rg.Text)
+		}
 		if err != nil {
 			undo()
+			rt.giveBack(j, "the block rung it was folded into, rung "+fmt.Sprint(next.rg.Number)+", is not carried")
 			rt.skipWhy(next, err.reason, err.text, next.rg.Text)
 			next.drop = true
+			apart[j] = true
 			break
 		}
+		delete(rt.folded, j)
 		bodies = more
+		made = append(made, fold{[]rungAt{{rt.src, j}}, ladderOf(pr, bodies)})
 		if h, l := rungComment(next.rg.Comment); h != "" || len(l) > 0 {
 			lines = append(lines, l...)
 			if h != "" {
@@ -772,32 +1278,200 @@ func (rt *routine) lower(i int, pr *parsed) {
 		}
 		next.drop = true
 		rt.p.imported++
+		last, ran = j, slices.Concat(ran, next.terms)
 	}
-	for k, body := range bodies {
-		name := fmt.Sprintf("r%d", pr.rg.Number)
-		if k > 0 {
-			name += string(rune('a' + k))
+	if len(bodies) == 1 {
+		if n := rt.foldOutputCopies(last, ran, bodies[0]); n > 0 {
+			copies := fold{ladder: ladderOf(pr, bodies)}
+			for j := last + 1; j <= last+n; j++ {
+				copies.rungs = append(copies.rungs, rungAt{rt.src, j})
+			}
+			made = append(made, copies)
 		}
-		out := outRung{Name: name, Body: strings.Join(body, " ")}
+	}
+	rt.p.lowered = append(rt.p.lowered, made)
+	for k, out := range ladderOf(pr, bodies) {
+		body := bodies[k]
 		if k == 0 {
 			out.Comment, out.Lines = header, lines
 		}
-		if m := pragma.LimitMarker(rt.limits); m != "" {
+		marks, pulses := rt.markers(body)
+		out.Comment = strings.TrimSpace(out.Comment + " " + marks)
+		if m := rt.edgeMarker(body, out.Name); m != "" {
 			out.Comment = strings.TrimSpace(out.Comment + " " + m)
 		}
-		var shots []pragma.OneShot // the one-shots this rung carries
-		for _, sh := range rt.oneShots {
-			if sh.Instr == "ONS" && onsIn(body, sh.Edge) || sh.Instr != "ONS" && slices.Contains(body, "( "+sh.Storage+" )") {
-				shots = append(shots, sh)
+		if m := rt.enMarker(body, out.Name); m != "" {
+			out.Comment = strings.TrimSpace(out.Comment + " " + m)
+		}
+		for _, d := range pulses {
+			rt.p.declare(d)
+			if rt.sc.routine != nil {
+				if rt.im.pulses == nil {
+					rt.im.pulses = map[scopedTag]bool{}
+				}
+				rt.im.pulses[scopedTag{rt.sc.routine.Owner, strings.ToLower(d.Name)}] = true
 			}
-		}
-		if m := pragma.OneShotMarker(shots); m != "" {
-			out.Comment = strings.TrimSpace(out.Comment + " " + m)
 		}
 		rt.p.rungs = append(rt.p.rungs, out)
 	}
 	rt.p.imported++
 }
+
+// misplacedBy records, for the next lowering to refuse, the helper rungs
+// whose place assumed that a rung continuing block rung i folds into it,
+// when it did not and stays a rung of its own (apart: it failed): one
+// folded into that continuation from ahead of rung i, which the writer
+// would put ahead of the continuation, after rung i; and a counter's RES
+// that rung i took from after the continuation, which the writer would put
+// right after rung i, ahead of it.
+func (rt *routine) misplacedBy(i int, took []*parsed, apart map[int]bool) {
+	pr := rt.rungs[i]
+	at := map[*parsed]int{}
+	for k, r := range rt.rungs {
+		at[r] = k
+	}
+	for j, next := range rt.rungs {
+		if next.cont != pr || next.drop && !apart[j] {
+			continue
+		}
+		for _, h := range rt.folded[j] {
+			if at[h] < i {
+				rt.misplace(h, at[h], fmt.Sprintf("its block rung, rung %d, continues rung %d but stays a rung of its own, so nautilus would write it after rung %d, not ahead of it", next.rg.Number, pr.rg.Number, pr.rg.Number))
+			}
+		}
+		for _, h := range took {
+			if at[h] > j {
+				rt.misplace(h, at[h], fmt.Sprintf("rung %d, which continues the CTU on rung %d, stays a rung of its own, so nautilus would write the reset ahead of it, right after rung %d", next.rg.Number, pr.rg.Number, pr.rg.Number))
+			}
+		}
+	}
+}
+
+func (rt *routine) misplace(h *parsed, k int, why string) {
+	if rt.im.misplaced == nil {
+		rt.im.misplaced = map[rungAt]*refusal{}
+	}
+	reason := "preset-move"
+	if len(h.terms) > 0 && instrIs(h.terms[len(h.terms)-1], "RES") != nil {
+		reason = "RES"
+	}
+	rt.im.misplaced[rungAt{rt.src, k}] = refuse(reason, "%s", why)
+}
+
+// ladderOf is the rungs the bodies pr became are, named for it.
+func ladderOf(pr *parsed, bodies [][]string) []outRung {
+	var out []outRung
+	for k, body := range bodies {
+		name := fmt.Sprintf("r%d", pr.rg.Number)
+		if k > 0 {
+			name += string(rune('a' + k))
+		}
+		out = append(out, outRung{Name: name, Body: strings.Join(body, " ")})
+	}
+	return out
+}
+
+// markers is the @logix markers of the rung body, and the declarations of
+// the instances its one-shots became (carryPulse).
+func (rt *routine) markers(body []string) (marks string, pulses []decl) {
+	var shots []pragma.OneShot
+	for _, sh := range rt.oneShots {
+		if sh.Instr == "ONS" && onsIn(body, sh.Edge) || sh.Instr != "ONS" && slices.Contains(body, "( "+sh.Storage+" )") {
+			shots = append(shots, sh)
+			if rt.pulses[sh.Edge] {
+				pulses = append(pulses, decl{Name: sh.Edge, Type: pulseType, Section: "VAR", Comment: l5x.NoteOneShot + sh.Storage + ": nautilus keeps its edge here, and the controller has no tag for it"})
+			}
+		}
+	}
+	return strings.TrimSpace(pragma.LimitMarker(rt.limits) + " " + pragma.OneShotMarker(shots)), pulses
+}
+
+// foldOutputCopies binds `Out => tag` on the calls in body for the rungs
+// right after rung i that the writer wrote for such a binding
+// (l5x.OutputCopy), in the writer's order, so the trip back gives the same
+// rungs. terms is what the body was lowered from. Only the form that holds
+// its target is the writer's for certain: a plain copy is folded where a
+// holding one comes after it, and is a rung of its own anywhere else, as it
+// was. A copy whose target is named on the rung after the call stays too:
+// the controller copies after the rung, and nautilus at the call. So does one
+// after a TND, which skips it. It returns how many rungs it folded.
+func (rt *routine) foldOutputCopies(i int, terms []l5x.Term, body []string) int {
+	if slices.ContainsFunc(termInstrs(terms), func(in *l5x.Instr) bool { return strings.EqualFold(in.Mnemonic, "TND") }) {
+		return 0
+	}
+	binds, sure, at := []func(){}, 0, 0
+	for _, next := range rt.rungs[i+1:] {
+		if next.drop || next.refused != nil || strings.TrimSpace(next.rg.Comment) != "" {
+			break
+		}
+		k, held, bind := rt.outputCopy(at, terms, body, next.terms)
+		if bind == nil {
+			break
+		}
+		at = k
+		binds = append(binds, func() { bind(); next.drop = true; rt.p.imported++ })
+		if held {
+			sure = len(binds)
+		}
+	}
+	for _, bind := range binds[:sure] {
+		bind()
+	}
+	return sure
+}
+
+// outputCopy finds the call in terms[from:] that rung copy copies an output
+// of, whether that copy holds its target, and what binds it (nil for none).
+func (rt *routine) outputCopy(from int, terms []l5x.Term, body []string, copy []l5x.Term) (at int, held bool, bind func()) {
+	for k := from; k < len(terms); k++ {
+		in := terms[k].Instr
+		if in == nil || len(in.Args) == 0 {
+			continue
+		}
+		a, f := rt.im.aois[strings.ToLower(in.Mnemonic)], rt.sc.lookup(in.Args[0])
+		if a == nil || f == nil {
+			continue
+		}
+		held := aoiEnableOut(a) && rt.im.stopsPower(terms[:k])
+		out, target, ok := l5x.ReadOutputCopy(a, in.Args[0], copy, held)
+		if !ok || rt.copiedLate(terms[k+1:], in, target) {
+			continue
+		}
+		ref, err := rt.ref(target, "")
+		for e := len(body) - 1; err == nil && e >= 0; e-- {
+			if head, isCall := strings.CutSuffix(body[e], ")"); isCall && strings.HasPrefix(head, f.name+":") {
+				return k, held, func() {
+					head = strings.TrimSuffix(body[e], ")")
+					if !strings.HasSuffix(head, "(") {
+						head += ", "
+					}
+					body[e] = head + l5x.Ident(out) + " => " + ref + ")"
+					rt.markWritten(target)
+				}
+			}
+		}
+	}
+	return 0, false, nil
+}
+
+// copiedLate reports that a copy made after the rung is not one made at the
+// call: what follows the call on the rung names the target (or the index in
+// it), or calls the same instance again.
+func (rt *routine) copiedLate(after []l5x.Term, call *l5x.Instr, target string) bool {
+	bases := append(rt.aliasNames(baseOf(target)), strings.ToLower(baseOf(target)))
+	if m := indexTagRe.FindStringSubmatch(target); m != nil {
+		bases = append(bases, strings.ToLower(m[1]))
+	}
+	late := false
+	walkTerms(after, func(in *l5x.Instr) {
+		late = late || strings.EqualFold(in.Mnemonic, call.Mnemonic) && len(in.Args) > 0 && strings.EqualFold(in.Args[0], call.Args[0]) ||
+			slices.ContainsFunc(in.Args, func(a string) bool { return slices.Contains(bases, strings.ToLower(baseOf(a))) })
+	})
+	return late
+}
+
+// indexTagRe finds the tag that indexes an operand, Level[i].
+var indexTagRe = regexp.MustCompile(`\[\s*([A-Za-z_][A-Za-z0-9_:]*)`)
 
 // keepCallOrSkip is keepOrSkip for rung i, which may be an Add-On
 // Instruction call the pre-pass folded its en_ helper rung into. Kept as
@@ -805,7 +1479,7 @@ func (rt *routine) lower(i int, pr *parsed) {
 // of it where it stood: the helper drives the call's enable. When either
 // cannot be kept so, both are comments (skipHelper), as before.
 func (rt *routine) keepCallOrSkip(i int, pr *parsed, reason, why string) {
-	rt.returnMoves(pr)
+	rt.giveBack(i, "the block rung it was folded into, rung "+fmt.Sprint(pr.rg.Number)+", is kept as Logix text or skipped")
 	if _, ok := rt.enable[i]; !ok || i == 0 {
 		rt.keepOrSkip(pr, reason, why)
 		return
@@ -958,6 +1632,7 @@ func (rt *routine) edgeOutputLegs(legs [][]l5x.Term, ahead bool) (coils []string
 			if m == "OSF" {
 				mode = "N"
 			}
+			rt.noteEdgePart("( "+mode+" "+q+" )", in.Mnemonic, in.Args[0], in.Args[1])
 			coils = append(coils, "( "+mode+" "+q+" )")
 			continue
 		}
@@ -1391,8 +2066,8 @@ func (rt *routine) splitIn(terms []l5x.Term, prefix []string, inPlace bool) ([][
 		case m == "ONS":
 			// A one-shot of the condition so far. Driving one OTE, it is
 			// the rising-edge coil ( P x ), its storage bit named in the
-			// header (carryONS). Driving anything else, the rung keeps
-			// its Logix text (splitONS).
+			// header (carryONS). Driving anything else, it is the edge
+			// block on the rung's power, inst:R_TRIG() (carryPulse).
 			if len(parts) == 0 {
 				return nil, refuse("ONS", "a one-shot with nothing ahead of it")
 			}
@@ -1414,10 +2089,11 @@ func (rt *routine) splitIn(terms []l5x.Term, prefix []string, inPlace bool) ([][
 			if i+1 == len(terms) {
 				return nil, refuse("ONS", "a one-shot at the rung's end drives nothing")
 			}
-			// The pulse would need a tag of its own, which the controller
-			// does not have: until the writer folds the two rungs back
-			// into one, the rung keeps its Logix text.
-			return nil, refuse("ONS", "%s", splitONS)
+			inst, err := rt.carryPulse(in, terms, i, len(prefix) > 0)
+			if err != nil {
+				return nil, err
+			}
+			add(inst + ":" + pulseType + "()")
 		case m == "OSR" || m == "OSF":
 			// OSR(st,q): q is TRUE one scan when the rung-in rises; the
 			// rung-in passes on, and st holds it. That is the ( P q )
@@ -1442,6 +2118,11 @@ func (rt *routine) splitIn(terms []l5x.Term, prefix []string, inPlace bool) ([][
 			var coils []string
 			if rt.writerEdge(in) {
 				rt.edges["st:"+strings.ToLower(in.Args[0])] = ""
+				mode := "P"
+				if m == "OSF" {
+					mode = "N"
+				}
+				rt.noteEdgePart("( "+mode+" "+q+" )", in.Mnemonic, in.Args[0], in.Args[1])
 			} else {
 				if why := rt.storageShared(in); why != "" {
 					return nil, refuse(m, "%s", why)
@@ -1565,6 +2246,15 @@ func (rt *routine) splitIn(terms []l5x.Term, prefix []string, inPlace bool) ([][
 			if err != nil {
 				return nil, err
 			}
+			if !eno && !slices.ContainsFunc(in.Args, rt.enHelperFolded) &&
+				(slices.ContainsFunc(prefix, func(p string) bool { return !strings.HasPrefix(p, "{ ") }) || slices.ContainsFunc(termInstrs(terms[:i]), rt.im.stops)) {
+				// Logix skips the call while the condition is false; a BOOL
+				// operand 1 is not the condition, and nautilus would give the
+				// input that. The writer's own shape passes an en_ tag. A
+				// condition in one leg of a branch is enough: the writer has
+				// no pin for the branch's power.
+				return nil, refuse("AOI", "%s is called behind a condition (or another call's output), and without an ENO nautilus cannot skip the call while it is false", in.Mnemonic)
+			}
 			if rt.holdsCoil(parts) && powerBound {
 				// The writer moves the condition and the coil to a helper
 				// rung that sets the call's power pin.
@@ -1576,11 +2266,13 @@ func (rt *routine) splitIn(terms []l5x.Term, prefix []string, inPlace bool) ([][
 				return out, nil
 			}
 			if !last && !rt.im.aoiENO(in.Mnemonic) {
-				// The writer's continuation: XIC(inst.<out>) or XIC(en_x).
+				// The writer's continuation: XIC(inst.<out>). (Its XIC(en_x)
+				// for a call with no BOOL output names the helper, which is
+				// then a tag of the program's, and the contact a contact.)
 				calledBare = true
 				if nx := instrIs(terms[i+1], "XIC"); nx != nil && len(nx.Args) == 1 {
 					a := nx.Args[0]
-					if (powerOut != "" && strings.EqualFold(a, in.Args[0]+"."+powerOut)) || genEn.MatchString(a) {
+					if powerOut != "" && strings.EqualFold(a, in.Args[0]+"."+powerOut) {
 						calledBare = false
 						i++
 					}
@@ -1589,6 +2281,11 @@ func (rt *routine) splitIn(terms []l5x.Term, prefix []string, inPlace bool) ([][
 		case m == "NOP":
 			// A NOP among other instructions carries nothing.
 		case m == "RES":
+			if len(in.Args) == 1 {
+				if f := rt.sc.lookup(baseOf(in.Args[0])); f != nil && strings.EqualFold(f.dtype, "TIMER") {
+					return nil, refuse("RES", "a timer reset that is not on its own rung right ahead of its TON in the same routine (nautilus binds the reset to the TON's call)")
+				}
+			}
 			return nil, refuse("RES", "a reset away from its counter's rung (nautilus binds R := on the CTU)")
 		case m == "AFI":
 			return nil, refuse("AFI", "always-false instruction")
@@ -1679,6 +2376,28 @@ func (rt *routine) splitIn(terms []l5x.Term, prefix []string, inPlace bool) ([][
 
 // hoistable are the instructions hoistBlocks gives a rung of their own.
 var hoistable = map[string]bool{"TON": true, "TOF": true, "CTU": true, "MSG": true}
+
+// stopsPower reports that terms can stop the rung's power (l5x.StopsPower).
+func (im *importer) stopsPower(terms []l5x.Term) bool { return l5x.StopsPower(terms, im.callStops) }
+
+// stops is stopsPower of one instruction.
+func (im *importer) stops(in *l5x.Instr) bool { return im.stopsPower([]l5x.Term{{Instr: in}}) }
+
+// callStops answers for a call of an Add-On Instruction (l5x.StopsPower). It
+// passes power on when nautilus continues from no output of the block (it
+// has no ENO and no BOOL output) and its logic does not name EnableOut, which
+// Logix continues from.
+func (im *importer) callStops(in *l5x.Instr) (stops, isCall bool) {
+	a := im.aois[strings.ToLower(in.Mnemonic)]
+	if a == nil {
+		return false, false
+	}
+	return aoiEnableOut(a) || slices.ContainsFunc(a.Parameters, func(p l5x.Parameter) bool {
+		return p.Usage == "Output" && strings.EqualFold(p.DataType, "BOOL") && !strings.EqualFold(p.Name, "EnableOut")
+	}) || slices.ContainsFunc(a.Routines, func(r *l5x.Routine) bool {
+		return bytes.Contains(bytes.ToLower(r.Raw), []byte("enableout"))
+	}), true
+}
 
 // isBox reports a data box: an instruction that writes an operand
 // (assignInstr, and the copies).
@@ -1983,6 +2702,9 @@ func (rt *routine) contact(in *l5x.Instr) ([]string, *refusal) {
 		if err != nil {
 			return nil, err
 		}
+		if part, ok := rt.helperParts[strings.ToLower(a)]; ok {
+			rt.noteHelperPart(e[:1]+ref, part)
+		}
 		return []string{e[:1] + ref}, nil
 	}
 	if strings.HasSuffix(strings.ToUpper(a), ".TT") {
@@ -2199,6 +2921,9 @@ func (rt *routine) ref(a string, blockType string) (string, *refusal) {
 	if m := rt.stringMember(a); m != "" {
 		return "", refuse("string", "%s: a string's %s has no form outside ST yet (#1842)", a, m)
 	}
+	if strings.EqualFold(rest, ".EnableIn") && rt.im.aois[strings.ToLower(f.dtype)] != nil {
+		return "", refuse("AOI", "%s is the rung-in of the last call of %s, which a nautilus block has no member for", a, base)
+	}
 	out, err := rt.accessors(rest)
 	if err != nil {
 		return "", err
@@ -2292,7 +3017,8 @@ func (rt *routine) block(in *l5x.Instr) (string, *refusal) {
 	f := rt.sc.lookup(baseOf(inst))
 	var binds []string
 	resetBind := ""
-	pv, hasVar := rt.presetVar[strings.ToLower(inst)]
+	site := siteKey(rt.at, inst)
+	pv, hasVar := rt.presetVar[site]
 	calc, hasCalc := rt.presetCalcOf(inst)
 	switch m {
 	case "TON", "TOF":
@@ -2306,7 +3032,7 @@ func (rt *routine) block(in *l5x.Instr) (string, *refusal) {
 		}
 		if hasCalc {
 			binds = append(binds, "PT := TO_TIME("+calc+")")
-		} else if ms, ok := rt.presetMs[strings.ToLower(inst)]; ok {
+		} else if ms, ok := rt.presetMs[site]; ok {
 			v := rt.sc.lookup(ms)
 			if !rt.im.declareFound(rt.sc, rt.p, v, "") {
 				return "", refuse("type", "%s has no nautilus declaration", ms)
@@ -2314,10 +3040,12 @@ func (rt *routine) block(in *l5x.Instr) (string, *refusal) {
 			binds = append(binds, "PT := TO_TIME("+v.name+")")
 		} else if hasVar {
 			v := rt.sc.lookup(pv)
-			rt.p.declare(decl{Name: v.name, Type: "TIME", Section: rt.sectionOf(v), Comment: "DINT milliseconds in the export; feeds a timer preset"})
+			rt.p.declare(decl{Name: v.name, Type: "TIME", Section: rt.sectionOf(v), Comment: l5x.NotePresetTime})
 			binds = append(binds, "PT := "+v.name)
-		} else if lit, ok := rt.presetLit[strings.ToLower(inst)]; ok {
+		} else if lit, ok := rt.presetLit[site]; ok {
 			binds = append(binds, "PT := "+timeLit(lit))
+		} else if why := rt.unsetPreset(strings.ToUpper(in.Mnemonic), inst, presetOf(f, inst)); why != nil {
+			return "", why
 		} else {
 			binds = append(binds, "PT := "+timeLit(presetOf(f, inst)))
 		}
@@ -2333,12 +3061,14 @@ func (rt *routine) block(in *l5x.Instr) (string, *refusal) {
 				return "", refuse("type", "%s has no nautilus declaration", pv)
 			}
 			binds = append(binds, "PV := "+v.name)
-		} else if lit, ok := rt.presetLit[strings.ToLower(inst)]; ok {
+		} else if lit, ok := rt.presetLit[site]; ok {
 			binds = append(binds, fmt.Sprintf("PV := %d", lit))
+		} else if why := rt.unsetPreset(strings.ToUpper(in.Mnemonic), inst, presetOf(f, inst)); why != nil {
+			return "", why
 		} else {
 			binds = append(binds, fmt.Sprintf("PV := %d", presetOf(f, inst)))
 		}
-		if cond, ok := rt.resetCond[strings.ToLower(inst)]; ok {
+		if cond, ok := rt.resetCond[site]; ok {
 			binds = append(binds, "R := "+cond)
 		}
 	}
@@ -2346,6 +3076,20 @@ func (rt *routine) block(in *l5x.Instr) (string, *refusal) {
 		binds = append(binds, resetBind)
 	}
 	return name + ":" + m + "(" + strings.Join(binds, ", ") + ")", nil
+}
+
+// unsetPreset refuses a call on an element of an array the routine runs at
+// a computed index (Ts[i], or Ts[3] beside a Ts[i]) that no MOVE right
+// ahead of it gives a preset. In Logix such a block runs on whatever the
+// element's .PRE holds, which other calls on the array may have set; a
+// nautilus call binds its preset, and the writer sets it with a MOVE onto
+// .PRE right ahead of the call, which would overwrite that preset.
+func (rt *routine) unsetPreset(m, inst string, pre int64) *refusal {
+	if !rt.reasserted(inst) {
+		return nil
+	}
+	n := rt.rungs[rt.at].rg.Number
+	return refuse("preset", "%s(%s) on rung %d runs on the preset its element holds, with no MOVE onto %s.PRE right ahead of it; nautilus binds a preset at each call, so the write would add MOVE(%d,%s.PRE) ahead of it, overwriting the preset the logic left there", m, inst, n, inst, pre, inst)
 }
 
 func (rt *routine) sectionOf(f *found) string {
@@ -2394,9 +3138,44 @@ func timeLit(ms int64) string {
 	return fmt.Sprintf("T#%dMS", ms)
 }
 
+// noteHeld fills the scope's held: the inputs each Add-On Instruction
+// instance's calls pass the instance's own parameter for.
+func (rt *routine) noteHeld() {
+	rt.sc.held = map[string]map[string]bool{}
+	for _, pr := range rt.rungs {
+		walkTerms(pr.terms, func(in *l5x.Instr) {
+			a := rt.im.aois[strings.ToLower(in.Mnemonic)]
+			if a == nil || len(in.Args) < 2 {
+				return
+			}
+			inst := strings.ToLower(in.Args[0])
+			for i := range a.Parameters {
+				p := &a.Parameters[i]
+				if p.Usage != "Input" || !slices.ContainsFunc(in.Args[1:], func(v string) bool { return ownParam(v, inst, p) }) {
+					continue
+				}
+				if rt.sc.held[inst] == nil {
+					rt.sc.held[inst] = map[string]bool{}
+				}
+				rt.sc.held[inst][strings.ToLower(p.Name)] = true
+			}
+		})
+	}
+}
+
+// ownParam says operand v is the instance's own parameter p: the call
+// stores the parameter back unchanged. It is how the writer spells an
+// input the nautilus call leaves out (#1977).
+func ownParam(v, inst string, p *l5x.Parameter) bool {
+	return strings.EqualFold(v, inst+"."+p.Name)
+}
+
 // aoiCall lowers Block(inst,in1,…) to inst:Block(P := in1, …). The
-// operand order is the definition's: Inputs then InOuts, Required or
-// not. Returns the name of the output the writer continues power from.
+// operands are the definition's CallParams; a Required Output comes back as
+// Q => tag. An input with no operand (not Required), or whose operand is
+// the instance's own parameter (ownParam), is left out, as long as the
+// rung's power still lands where it did. Returns the name of the output the
+// writer continues power from.
 func (rt *routine) aoiCall(in *l5x.Instr) (text, powerOut string, powerBound bool, err *refusal) {
 	a := rt.im.aois[strings.ToLower(in.Mnemonic)]
 	if len(in.Args) < 1 {
@@ -2420,7 +3199,8 @@ func (rt *routine) aoiCall(in *l5x.Instr) (text, powerOut string, powerBound boo
 	if own {
 		f.name = l5x.Ident(f.tag.Name) // the file's own instance, as declareFound has it
 	}
-	d := decl{Name: f.name, Type: l5x.Ident(a.Name), Section: "VAR", Comment: firstLine(descOf(f))}
+	d := decl{Name: f.name, Type: l5x.Ident(a.Name), Section: "VAR"}
+	rt.im.describe(rt.sc.owner, &d, descOf(f))
 	if f.ext && f.tag != nil && !own {
 		rt.im.aoiDeclared[strings.ToLower(f.tag.Name)] = true
 	}
@@ -2432,21 +3212,13 @@ func (rt *routine) aoiCall(in *l5x.Instr) (text, powerOut string, powerBound boo
 		rt.im.movedInstance(f)
 	}
 	if f.tag != nil {
-		// The call binds every Input, so only what the call leaves at its
-		// stored value (the Outputs) is carried.
-		d.Init = aoiInstanceInit(a, f.tag.Value, rt.im, true, rt.conditioned)
+		// Carried: what the call leaves at its stored value (the Outputs,
+		// an input it has no operand for, and one bound to the instance's
+		// own parameter).
+		d.Init = aoiInstanceInit(a, f.tag.Value, rt.im, rt.sc.held[strings.ToLower(inst)], rt.conditioned)
 	}
 	rt.p.declare(d)
-	var params []*l5x.Parameter
-	for i := range a.Parameters {
-		p := &a.Parameters[i]
-		if strings.EqualFold(p.Name, "EnableIn") || strings.EqualFold(p.Name, "EnableOut") {
-			continue
-		}
-		if p.Usage == "Input" || p.Usage == "InOut" {
-			params = append(params, p)
-		}
-	}
+	params := a.CallParams()
 	for _, p := range params {
 		if _, ok := rt.im.typeText(p.DataType, dimText(p.Dimension)); !ok && moduleDefined(p.DataType) {
 			return "", "", false, refuse("type", "%s(%s): parameter %s: %s; %s", a.Name, strings.Join(in.Args, ","), p.Name, typeMissing(p.DataType), moduleAdvice)
@@ -2455,10 +3227,41 @@ func (rt *routine) aoiCall(in *l5x.Instr) (text, powerOut string, powerBound boo
 	if len(in.Args)-1 != len(params) {
 		return "", "", false, refuse("AOI", "%s(%s): %d operands for %d parameters", a.Name, strings.Join(in.Args, ","), len(in.Args)-1, len(params))
 	}
+	hasEN := false
+	for i := range a.Parameters {
+		if p := &a.Parameters[i]; isPowerEN(p) {
+			if hasEN = true; !p.Required {
+				return "", "", false, refuse("AOI", "%s: EN is not Required, so the call leaves it alone, and in nautilus the rung's power drives it", a.Name)
+			}
+		}
+	}
 	var binds []string
-	for i, p := range params {
-		v := in.Args[i+1]
+	enPart := ""
+	ops := in.Args[1:]
+	for i := range a.Parameters {
+		p := &a.Parameters[i]
+		v := inst + "." + p.Name // the instance's own value: no operand
+		if slices.Contains(params, p) {
+			v, ops = ops[0], ops[1:]
+		} else if p.Usage != "Input" || strings.EqualFold(p.Name, "EnableIn") {
+			continue
+		}
+		if p.Usage == "Output" {
+			ref, err := rt.ref(v, "")
+			if err != nil {
+				return "", "", false, err
+			}
+			rt.markWritten(v)
+			binds = append(binds, l5x.Ident(p.Name)+" => "+ref)
+			continue
+		}
 		switch {
+		case p.Usage == "Input" && ownParam(v, inst, p) &&
+			(!strings.EqualFold(p.DataType, "BOOL") || (hasEN && !isPowerEN(p)) || (!hasEN && powerBound)):
+			// The call keeps the parameter's value: an unbound input. A
+			// BOOL left out where the rung's power would land on it (no EN,
+			// and no BOOL before it takes the power) stays bound.
+			continue
 		case v == "1" && p.Usage == "Input" && strings.EqualFold(p.DataType, "BOOL") && rt.im.aoiENO(a.Name):
 			// Power is the rung's, as the block's execution control, so a
 			// BOOL input bound to 1 is just that input.
@@ -2468,7 +3271,10 @@ func (rt *routine) aoiCall(in *l5x.Instr) (text, powerOut string, powerBound boo
 			// The writer's power pin: unbound, the rail drives it.
 			powerBound = true
 			continue
-		case genEn.MatchString(v) && p.Usage == "Input" && strings.EqualFold(p.DataType, "BOOL") && !powerBound:
+		case rt.enHelperFolded(v) && p.Usage == "Input" && strings.EqualFold(p.DataType, "BOOL") && !powerBound:
+			// The writer names the helper after the rung and the
+			// instance as nautilus has it.
+			enPart, _ = pragma.EnRungOf(v, f.name)
 			powerBound = true
 			continue
 		case v == "0" && p.Usage == "Input" && strings.EqualFold(p.DataType, "BOOL"):
@@ -2490,7 +3296,20 @@ func (rt *routine) aoiCall(in *l5x.Instr) (text, powerOut string, powerBound boo
 			break
 		}
 	}
-	return f.name + ":" + l5x.Ident(a.Name) + "(" + strings.Join(binds, ", ") + ")", powerOut, powerBound, nil
+	text = f.name + ":" + l5x.Ident(a.Name) + "(" + strings.Join(binds, ", ") + ")"
+	if enPart != "" {
+		if rt.enParts == nil {
+			rt.enParts = map[string]string{}
+		}
+		rt.enParts[text] = enPart
+	}
+	return text, powerOut, powerBound, nil
+}
+
+// isPowerEN says p is the EN input a rung's power lands on when the block
+// declares one.
+func isPowerEN(p *l5x.Parameter) bool {
+	return p.Usage == "Input" && strings.EqualFold(p.DataType, "BOOL") && strings.EqualFold(p.Name, "EN")
 }
 
 // mark notes what lowering a rung changes beyond its own text, and
@@ -2678,6 +3497,15 @@ func containsBox(parts []string) bool {
 	return false
 }
 
+// hiddenTag is whether a source-protected routine may name the tag (hidden):
+// what the readable routines say of it is not all there is.
+func (rt *routine) hiddenTag(name string) bool {
+	if f := rt.sc.lookup(name); f != nil && f.tag != nil {
+		return rt.im.hidden(f.tag.Scope)
+	}
+	return rt.im.hidden("")
+}
+
 // timerRunBy reports which instruction runs a timer in this routine
 // ("TON", "TOF", "RTO"), or "" when none does.
 func (rt *routine) timerRunBy(inst string) string {
@@ -2694,18 +3522,208 @@ func (rt *routine) timerRunBy(inst string) string {
 }
 
 // ioAlias gives a rack point a tag: Local:1:I.Data.3 → Local_1_I_Data_3,
-// recorded for the tag file with its alias.
+// recorded for the tag file with its alias. The names are chosen once for
+// the whole export (planIO), so a point has the same name in any order of
+// the rungs and in a one-routine import of the same export.
 func (rt *routine) ioAlias(operand string) (string, *refusal) {
-	name := l5x.Ident(strings.NewReplacer(":", "_", ".", "_", "[", "_", "]", "").Replace(operand))
-	if rt.im.ioAliases == nil {
-		rt.im.ioAliases = map[string]string{}
+	im := rt.im
+	if im.ioAliases == nil {
+		im.ioAliases = map[string]string{}
 	}
-	if prev, ok := rt.im.ioAliases[name]; ok && prev != operand {
-		return "", refuse("io", "two rack points name the tag %s (%s, %s)", name, prev, operand)
+	im.planIO()
+	key := strings.ToLower(strings.TrimSpace(operand))
+	name, ok := im.ioNames[key]
+	if !ok {
+		// an operand the plan did not read (not a term of a ladder rung):
+		// the first name free of everything the plan holds
+		im.ioPoints[key] = operand
+		im.assignIO([]string{key})
+		name = im.ioNames[key]
 	}
-	rt.im.ioAliases[name] = operand
+	im.ioAliases[name] = im.ioPoints[key]
 	rt.p.declare(decl{Name: name, Type: ioType(operand), Section: "VAR_EXTERNAL"})
 	return name, nil
+}
+
+// ioPlainName is the name a rack point would have with nothing in its way.
+func ioPlainName(operand string) string {
+	return l5x.Ident(strings.NewReplacer(":", "_", ".", "_", "[", "_", "]", "").Replace(operand))
+}
+
+// programLogic is the routines of a program that become logic: the ones
+// importProgram lowers, a main routine that only calls the others left out.
+func programLogic(prog *l5x.Program) []*l5x.Routine {
+	var logic []*l5x.Routine
+	for _, r := range prog.Routines {
+		if r.Type == "FBD" && strings.EqualFold(r.Name, prog.MainRoutineName) {
+			if body, err := l5x.ParseFBD(r); err == nil && isDispatcher(body, prog.Routines) {
+				continue
+			}
+		}
+		if r.Type == "RLL" || r.Type == "ST" || r.Type == "FBD" {
+			logic = append(logic, r)
+		}
+	}
+	return logic
+}
+
+// planIO reads every rung of the whole export once: the rack points the
+// ladders name (compared without case, the first spelling in sorted order
+// is the point's operand) and the programs whose routines name each, then
+// chooses every point's alias name before any is given out (assignIO).
+// Only a ladder routine of a program names a rack point; an Add-On
+// Instruction's routine cannot (its operands are its parameters and
+// locals), so a block's locals and parameters never meet an alias.
+func (im *importer) planIO() {
+	if im.ioNames != nil {
+		return
+	}
+	im.ioNames = map[string]string{}
+	im.ioPoints = map[string]string{}
+	im.ioGiven = map[string]bool{}
+	im.ioProgs = map[string]map[string]bool{}
+	if im.file == nil || im.file.Controller == nil {
+		return
+	}
+	for _, prog := range im.file.Controller.Programs {
+		for _, r := range programLogic(prog) {
+			if r.Type != "RLL" {
+				continue
+			}
+			for _, rg := range r.Rungs {
+				terms, err := l5x.ParseRung(rg.Text)
+				if err != nil {
+					continue
+				}
+				walkTerms(terms, func(in *l5x.Instr) {
+					for _, a := range in.Args {
+						a = strings.TrimSpace(a)
+						if !strings.Contains(a, ":") || strings.HasPrefix(strings.ToUpper(a), "S:") {
+							continue
+						}
+						k := strings.ToLower(a)
+						if prev, ok := im.ioPoints[k]; !ok || a < prev {
+							im.ioPoints[k] = a
+						}
+						if im.ioProgs[k] == nil {
+							im.ioProgs[k] = map[string]bool{}
+						}
+						im.ioProgs[k][prog.Name] = true
+					}
+				})
+			}
+		}
+	}
+	keys := make([]string, 0, len(im.ioPoints))
+	for k := range im.ioPoints {
+		keys = append(keys, k)
+	}
+	im.assignIO(keys)
+}
+
+// assignIO names the points, in sorted order of their operands. A tag of
+// the export that is an alias of the point under its plain name or the
+// plain name and _n is the alias (the lowest such one): naut's own write
+// adds exactly that, so the next import takes it back. Then a point whose
+// plain name is free keeps it, and the others take the first _2, _3 ...
+// free of every tag, every point's plain name and every name given. A
+// name's use is limited to what can see it: a controller tag, a promoted
+// program tag (<Program>_<Tag>), and a tag of a program of one routine
+// only where that routine names the point.
+func (im *importer) assignIO(keys []string) {
+	sort.Strings(keys)
+	for _, k := range keys {
+		if im.ioNames[k] != "" {
+			continue
+		}
+		plain := strings.ToLower(ioPlainName(im.ioPoints[k]))
+		best, bestN := "", 0
+		for _, t := range im.ctrl {
+			if strings.ToLower(strings.TrimSpace(t.AliasFor)) != k {
+				continue
+			}
+			n := 1
+			low := strings.ToLower(l5x.Ident(t.Name))
+			if low != plain {
+				rest, ok := strings.CutPrefix(low, plain+"_")
+				var err error
+				if n, err = strconv.Atoi(rest); !ok || err != nil || n < 2 || strconv.Itoa(n) != rest {
+					continue
+				}
+			}
+			if im.ioGiven[low] {
+				continue
+			}
+			if best == "" || n < bestN {
+				best, bestN = l5x.Ident(t.Name), n
+			}
+		}
+		if best != "" {
+			im.ioNames[k] = best
+			im.ioGiven[strings.ToLower(best)] = true
+			if im.ioClaimed == nil {
+				im.ioClaimed = map[string]bool{}
+			}
+			im.ioClaimed[strings.ToLower(best)] = true
+		}
+	}
+	plains := map[string]bool{}
+	for k := range im.ioPoints {
+		plains[strings.ToLower(ioPlainName(im.ioPoints[k]))] = true
+	}
+	// a plain name goes to one point: the first of those that share it
+	var later []string
+	for _, k := range keys {
+		if im.ioNames[k] != "" {
+			continue
+		}
+		plain := ioPlainName(im.ioPoints[k])
+		if im.ioTaken(plain, k) || im.ioGiven[strings.ToLower(plain)] {
+			later = append(later, k)
+			continue
+		}
+		im.ioNames[k] = plain
+		im.ioGiven[strings.ToLower(plain)] = true
+	}
+	for _, k := range later {
+		plain := ioPlainName(im.ioPoints[k])
+		name := plain
+		for n := 2; im.ioTaken(name, k) || im.ioGiven[strings.ToLower(name)] || plains[strings.ToLower(name)]; n++ {
+			name = fmt.Sprintf("%s_%d", plain, n)
+		}
+		im.ioNames[k] = name
+		im.ioGiven[strings.ToLower(name)] = true
+		im.proj.note("", -1, "io-alias-renamed", fmt.Sprintf("rack point %s would be the tag %s, which is another tag's name in the export or another rack point's, so the alias is %s; the tag keeps its name", im.ioPoints[k], plain, name))
+	}
+}
+
+// ioTaken says a name is one the point (by key) cannot have: a controller
+// tag, a name a program of several routines gives its tags (promoted), or a
+// tag of a program of one routine whose routine names the point.
+func (im *importer) ioTaken(name, key string) bool {
+	low := strings.ToLower(l5x.Ident(name))
+	if _, ok := im.ctrl[low]; ok {
+		return true
+	}
+	if im.file == nil || im.file.Controller == nil {
+		return false
+	}
+	for _, prog := range im.file.Controller.Programs {
+		multi := len(programLogic(prog)) > 1
+		for _, t := range prog.Tags {
+			switch {
+			case multi:
+				if strings.ToLower(l5x.Ident(prog.Name)+"_"+l5x.Ident(t.Name)) == low {
+					return true
+				}
+			case im.ioProgs[key][prog.Name]:
+				if strings.ToLower(l5x.Ident(t.Name)) == low {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // ioType guesses a rack point's type from its address: a trailing bit
@@ -2771,7 +3789,7 @@ func (rt *routine) clockInstance() string {
 	for n := 2; rt.sc.lookup(name) != nil; n++ {
 		name = fmt.Sprintf("wallClock%d", n)
 	}
-	rt.p.declare(decl{Name: name, Type: "LOCAL_TIME", Section: "VAR", Comment: "the controller's calendar (Logix GSV WallClockTime LocalDateTime)"})
+	rt.p.declare(decl{Name: name, Type: "LOCAL_TIME", Section: "VAR", Comment: l5x.NoteWallClock})
 	return name
 }
 
@@ -2823,4 +3841,11 @@ func (rt *routine) storageShared(self *l5x.Instr) string {
 		return why
 	}
 	return rt.namedElsewhere(self, 0, contactsRead, contactsRead)
+}
+
+// endsRoutine reports whether rung k has a TND, a nautilus ( RETURN ), at
+// any depth: as its last term, or in a branch's leg (the writer writes
+// `( Y ) ( RETURN )` after a counter's done bit as XIC(c.DN)[OTE(Y) ,TND() ]).
+func (rt *routine) endsRoutine(k int) bool {
+	return slices.ContainsFunc(termInstrs(rt.rungs[k].terms), func(in *l5x.Instr) bool { return strings.EqualFold(in.Mnemonic, "TND") })
 }

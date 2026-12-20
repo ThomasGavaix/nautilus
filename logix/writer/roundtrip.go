@@ -2,6 +2,7 @@ package writer
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/joyautomation/nautilus/lang/l5x"
@@ -138,8 +139,11 @@ func (c *cmp) take(rung string) (ld.Rung, bool) {
 	return r, true
 }
 
-// logixRef is the operand spelling the rewrites call for.
-func (c *cmp) logixRef(ref string) string {
+// logixRef is the operand spelling the rewrites call for, under the
+// controller's names.
+func (c *cmp) logixRef(ref string) string { return l5x.LogixNames(c.rewritten(ref), false) }
+
+func (c *cmp) rewritten(ref string) string {
 	base, rest := splitRef(ref)
 	if rest == "" || rest[0] == '[' {
 		return ref
@@ -239,7 +243,7 @@ func (c *cmp) edgeCoil(r ld.Rung, ec ld.Element) []ld.Element {
 	if ec.Mode == "N" {
 		kind, fn = "ft", "OSF"
 	}
-	base := kind + "_" + sanitizeIdent(r.Name) + "_" + sanitizeIdent(ec.Ref)
+	base := kind + "_" + sanitizeIdent(edgeRung(r)) + "_" + sanitizeIdent(ec.Ref)
 	st := base
 	if n := c.seen[strings.ToLower(base)]; n > 0 {
 		st = fmt.Sprintf("%s_%d", base, n+1)
@@ -293,7 +297,7 @@ func (c *cmp) edgeLegs(r ld.Rung, coils []ld.Element) []ld.Element {
 			if ec.Mode == "N" {
 				kind, fn = "ft", "OSF"
 			}
-			base := kind + "_" + sanitizeIdent(r.Name) + "_" + sanitizeIdent(ec.Ref)
+			base := kind + "_" + sanitizeIdent(edgeRung(r)) + "_" + sanitizeIdent(ec.Ref)
 			st := base
 			if n := c.seen[strings.ToLower(base)]; n > 0 {
 				st = fmt.Sprintf("%s_%d", base, n+1)
@@ -366,14 +370,14 @@ func (c *cmp) helpers(r ld.Rung, elems []ld.Element, top bool) {
 				}
 			}
 			if e.Mode == "P" && head {
-				c.seen[strings.ToLower("rt_"+sanitizeIdent(r.Name)+"_"+sanitizeIdent(e.Ref))]++
+				c.seen[strings.ToLower("rt_"+sanitizeIdent(edgeRung(r))+"_"+sanitizeIdent(e.Ref))]++
 				continue
 			}
 			kind, instr := "rt", "OSR"
 			if e.Mode == "N" {
 				kind, instr = "ft", "OSF"
 			}
-			base := kind + "_" + sanitizeIdent(r.Name) + "_" + sanitizeIdent(e.Ref)
+			base := kind + "_" + sanitizeIdent(edgeRung(r)) + "_" + sanitizeIdent(e.Ref)
 			n := c.seen[strings.ToLower(base)]
 			c.seen[strings.ToLower(base)]++
 			st := base
@@ -405,13 +409,13 @@ func (c *cmp) helpers(r ld.Rung, elems []ld.Element, top bool) {
 						if !ok {
 							return
 						}
-						want := val + ", " + e.Inst + ".PRE"
+						want := c.logixRef(val) + ", " + l5x.LogixName(e.Inst) + ".PRE"
 						if len(hr.Elements) != 1 || len(hr.Coils) != 0 || hr.Elements[0].Kind != "fn" || hr.Elements[0].Fn != "MOVE" || hr.Elements[0].Args != want {
 							c.problemf(r.Name, "expected the preset helper MOVE(%s), got %+v / %+v", want, hr.Elements, hr.Coils)
 						}
 					}
 				case "R":
-					c.resets = append(c.resets, val+"|"+e.Inst)
+					c.resets = append(c.resets, c.logixRef(val)+"|"+l5x.LogixName(e.Inst))
 				case "RESET":
 					// TONR: the RES rung runs ahead of the timer's rung.
 					hr, ok := c.take(r.Name)
@@ -419,7 +423,7 @@ func (c *cmp) helpers(r ld.Rung, elems []ld.Element, top bool) {
 						return
 					}
 					n := len(hr.Elements)
-					if n == 0 || hr.Elements[n-1].Kind != "fn" || hr.Elements[n-1].Fn != "RES" || hr.Elements[n-1].Args != e.Inst {
+					if n == 0 || hr.Elements[n-1].Kind != "fn" || hr.Elements[n-1].Fn != "RES" || hr.Elements[n-1].Args != l5x.LogixName(e.Inst) {
 						c.problemf(r.Name, "expected the reset rung …RES(%s) ahead of the TONR, got %+v", e.Inst, hr.Elements)
 					}
 				}
@@ -538,7 +542,7 @@ func (c *cmp) series(r ld.Rung, elems []ld.Element, top, noCoils bool) {
 				if !ok {
 					return
 				}
-				st := "rt_" + sanitizeIdent(r.Name) + "_" + sanitizeIdent(e.Ref)
+				st := "rt_" + sanitizeIdent(edgeRung(r)) + "_" + sanitizeIdent(e.Ref)
 				if g1.Kind != "contact" || g1.Ref != c.logixRef(e.Ref) || g1.Neg || g2.Kind != "fn" || g2.Fn != "ONS" || g2.Args != st {
 					c.problemf(r.Name, "elements %+v %+v, want XIC(%s)ONS(%s)", g1, g2, e.Ref, st)
 				}
@@ -572,7 +576,7 @@ func (c *cmp) series(r ld.Rung, elems []ld.Element, top, noCoils bool) {
 				if e.Mode == "N" {
 					kind, fn = "ft", "OSF"
 				}
-				base := kind + "_" + sanitizeIdent(r.Name) + "_" + sanitizeIdent(e.Ref)
+				base := kind + "_" + sanitizeIdent(edgeRung(r)) + "_" + sanitizeIdent(e.Ref)
 				st := base
 				if n := c.seen[strings.ToLower(base)]; n > 0 {
 					st = fmt.Sprintf("%s_%d", base, n+1)
@@ -601,7 +605,7 @@ func (c *cmp) series(r ld.Rung, elems []ld.Element, top, noCoils bool) {
 					return
 				}
 				target := c.logixRef(a.Target)
-				if g.Kind != "fn" || !dataInstr[g.Fn] || !containsOperand(g.Args, target) {
+				if g.Kind != "fn" || !assigns(a, g.Fn) || !containsOperand(g.Args, target) {
 					c.problemf(r.Name, "element %+v, want a data instruction writing %s", g, target)
 				}
 			}
@@ -636,6 +640,13 @@ func (c *cmp) series(r ld.Rung, elems []ld.Element, top, noCoils bool) {
 				return
 			}
 			typ := strings.ToUpper(e.Type)
+			if typ == pulseType {
+				// an import's one-shot: an ONS on the header's storage bit
+				if st, ok := c.takeONS(e.Inst); !ok || g.Kind != "fn" || g.Fn != "ONS" || g.Args != st {
+					c.problemf(r.Name, "element %+v, want ONS(%s) for %s:%s", g, st, e.Inst, e.Type)
+				}
+				continue
+			}
 			if typ == setClockType {
 				if src, why := setClockSource(e.Args); why != "" {
 					c.problemf(r.Name, "SET_CLOCK %s: %s", e.Inst, why)
@@ -662,6 +673,19 @@ func (c *cmp) series(r ld.Rung, elems []ld.Element, top, noCoils bool) {
 				if want := "WallClockTime, , LocalDateTime, " + dest; g.Kind != "fn" || g.Fn != "GSV" || g.Args != want {
 					c.problemf(r.Name, "element %+v, want GSV(%s)", g, want)
 				}
+				// The writer refused a call whose bindings do not read, so
+				// the ones that remain are copied in order.
+				outs, _ := localTimeOuts(e.Args)
+				for _, o := range outs {
+					mv, ok := c.next(r)
+					if !ok {
+						return
+					}
+					fn, args := localTimeOutCopy(e.Inst, o, c.logixRef(o.target))
+					if mv.Kind != "fn" || mv.Fn != fn || mv.Args != args {
+						c.problemf(r.Name, "element %+v, want %s(%s)", mv, fn, args)
+					}
+				}
 				if copyTo != "" {
 					m := localTimeElemRe.FindStringSubmatch(copyTo)
 					k := atoi(m[2])
@@ -680,8 +704,8 @@ func (c *cmp) series(r ld.Rung, elems []ld.Element, top, noCoils bool) {
 			if typ == "TONR" {
 				typ = "TON"
 			}
-			if g.Kind != "fb" || g.Inst != e.Inst || g.Type != typ || g.Args != "?, ?" {
-				c.problemf(r.Name, "element %+v, want %s(%s,?,?)", g, typ, e.Inst)
+			if g.Kind != "fb" || g.Inst != l5x.LogixName(e.Inst) || g.Type != typ || g.Args != "?, ?" {
+				c.problemf(r.Name, "element %+v, want %s(%s,?,?)", g, typ, l5x.LogixName(e.Inst))
 			}
 			if last && noCoils {
 				continue
@@ -707,8 +731,8 @@ func (c *cmp) series(r ld.Rung, elems []ld.Element, top, noCoils bool) {
 			if !ok {
 				return
 			}
-			if d.Kind != "contact" || d.Ref != e.Inst+".DN" || d.Neg {
-				c.problemf(r.Name, "element %+v after %s, want XIC(%s.DN)", d, e.Inst, e.Inst)
+			if dn := l5x.LogixName(e.Inst) + ".DN"; d.Kind != "contact" || d.Ref != dn || d.Neg {
+				c.problemf(r.Name, "element %+v after %s, want XIC(%s)", d, e.Inst, dn)
 			}
 		}
 	}
@@ -734,8 +758,15 @@ func (c *cmp) tags() {
 		if strings.EqualFold(v.Section, "VAR") {
 			scope = c.opts.Program
 		}
-		expected[scope+"/"+v.Name] = true
-		t := byScope[scope][v.Name]
+		name := l5x.LogixName(v.Name)
+		expected[scope+"/"+name] = true
+		t := byScope[scope][name]
+		if strings.EqualFold(strings.TrimSpace(v.Type), pulseType) {
+			if t != nil {
+				c.problemf("", "R_TRIG %s has a tag; its call is an ONS on the storage bit the header names", v.Name)
+			}
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(v.Type), setClockType) {
 			if t != nil {
 				c.problemf("", "SET_CLOCK %s has a tag; every call is an SSV", v.Name)
@@ -889,6 +920,13 @@ func roundTripAgainst(src string, opts Options, doc []byte) ([]byte, []string, e
 }
 
 var dataInstr = map[string]bool{"MOVE": true, "ADD": true, "SUB": true, "MUL": true, "DIV": true, "ABS": true, "CPT": true, "COP": true, "CPS": true}
+
+// assigns reports whether fn is an instruction the writer may write a as:
+// one it picks by itself, or the one an import's mark on a names
+// (MarkedMnemonics).
+func assigns(a ld.Assignment, fn string) bool {
+	return dataInstr[fn] || slices.Contains(MarkedMnemonics, fn) && a.Pragma("logix "+fn)
+}
 
 // containsOperand reports whether a comma-separated operand list names
 // target as one operand.

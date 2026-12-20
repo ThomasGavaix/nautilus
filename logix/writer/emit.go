@@ -62,6 +62,7 @@ func emit(lw *lowered, o Options) []byte {
 				w(`</Description>`)
 			}
 			w(`<Members>`)
+			host := ""
 			for _, m := range u.Members {
 				radix := radixOf(m.DataType)
 				if m.Struct != nil || m.Str {
@@ -80,7 +81,15 @@ func emit(lw *lowered, o Options) []byte {
 				if m.ext != "" {
 					ext = attr(m.ext)
 				}
-				w(`<Member Name="%s" DataType="%s" Dimension="%d" Radix="%s" Hidden="%t" ExternalAccess="%s"%s`, attr(m.Name), m.DataType, m.Dim, radix, m.hidden, ext, end)
+				dataType, overlay := m.DataType, ""
+				if m.host != "" { // a bit of the hidden SINT ahead of its first (hostBits)
+					if m.host != host {
+						w(`<Member Name="%s" DataType="SINT" Dimension="0" Radix="Decimal" Hidden="true" ExternalAccess="Read/Write"/>`, attr(m.host))
+					}
+					dataType, overlay = "BIT", fmt.Sprintf(` Target="%s" BitNumber="%d"`, attr(m.host), m.bit)
+				}
+				host = m.host
+				w(`<Member Name="%s" DataType="%s" Dimension="%d" Radix="%s" Hidden="%t"%s ExternalAccess="%s"%s`, attr(m.Name), dataType, m.Dim, radix, m.hidden, overlay, ext, end)
 				if m.Desc != "" {
 					w(`<Description>`)
 					w(`%s`, cdata(m.Desc))
@@ -873,6 +882,7 @@ func emitAOIs(b *strings.Builder, lw *lowered, o Options) {
 					req, ext = false, "Read Only"
 				}
 				w(`<Parameter Name="%s" TagType="Base" DataType="%s"%s Usage="%s" Radix="%s" Required="%t" Visible="%t" ExternalAccess="%s">`, attr(p.Name), p.DataType, dims, p.Usage, prx, pflag(p.required, req), pflag(p.visible, true), pext(ext))
+				emitDescription(w, p.Desc)
 				def := paramDefault(p)
 				w(`<DefaultData Format="L5K">`)
 				w(`%s`, cdata(l5kScalar(p.DataType, def)))
@@ -882,6 +892,12 @@ func emitAOIs(b *strings.Builder, lw *lowered, o Options) {
 				w(`</DefaultData>`)
 				w(`</Parameter>`)
 			case "InOut":
+				if p.Desc != "" {
+					w(`<Parameter Name="%s" TagType="Base" DataType="%s"%s Usage="InOut" Required="%t" Visible="%t"%s>`, attr(p.Name), p.DataType, dims, pflag(p.required, true), pflag(p.visible, true), inOutExt(p))
+					emitDescription(w, p.Desc)
+					w(`</Parameter>`)
+					break
+				}
 				w(`<Parameter Name="%s" TagType="Base" DataType="%s"%s Usage="InOut" Required="%t" Visible="%t"%s/>`, attr(p.Name), p.DataType, dims, pflag(p.required, true), pflag(p.visible, true), inOutExt(p))
 			}
 		}
@@ -958,6 +974,7 @@ func emitLocalTag(b *strings.Builder, t tagDef) {
 	} else {
 		w(`<LocalTag Name="%s" DataType="%s"%s ExternalAccess="%s">`, attr(t.Name), t.DataType, dims, ext)
 	}
+	emitDescription(w, t.Desc)
 	if t.AOI && t.AOIData != nil {
 		w(`<DefaultData Format="Decorated">`)
 		writeAOIStructure(w, t.DataType, t.AOIData)
@@ -1073,7 +1090,7 @@ func WriteSkeleton(path, src string, opts Options) ([]byte, []Diag, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	lw.refuseCarried()
+	lw.refuseUnsendable()
 	if len(lw.diags) > 0 {
 		return nil, lw.diags, nil
 	}
@@ -1313,4 +1330,14 @@ func LocalOnlyModulesXML(processor, major, minor string) string {
 	o := Options{ProcessorType: processor, MajorRev: major, MinorRev: minor}.withDefaults("")
 	lm, _ := localModuleFor(o.ProcessorType, o.MajorRev)
 	return generatedModules(o, lm, false)
+}
+
+// emitDescription writes an element's <Description>, none for "".
+func emitDescription(w func(string, ...any), desc string) {
+	if desc == "" {
+		return
+	}
+	w(`<Description>`)
+	w(`%s`, cdata(desc))
+	w(`</Description>`)
 }

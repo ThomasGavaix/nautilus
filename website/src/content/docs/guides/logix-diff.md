@@ -41,12 +41,12 @@ Two numbers are never treated as the same unless both value and type match:
 
 | Code | Meaning |
 |---|---|
-| 0 | Nothing changed. `EQUIVALENT-TEXT` items are listed and still exit 0. |
+| 0 | Nothing changed in behaviour. `EQUIVALENT-TEXT` items (a comment, spacing, spelling) are listed and still exit 0, and the summary says so. Exit 0 is not "nothing to send": `naut logix deploy` sends a changed comment. |
 | 1 | Something is `CHANGED`. |
 | 2 | Usage error, or a file that does not parse. |
 | 3 | Something is `REFUSED` or `NOT-CARRIED`: the comparison is incomplete, so "nothing changed" is not claimed. Exit 3 wins over 1. |
 
-Only exit 0 means the round trip is clean.
+Only exit 0 means the round trip is clean in behaviour. Read the `EQUIVALENT-TEXT` lines too if you are about to deploy.
 
 ## Leaving tag values out
 
@@ -105,10 +105,13 @@ reported as `EQUIVALENT-TEXT` when it differs. Whitespace inside quoted
 string data counts: two spaces are two characters.
 
 A `DataExchangeId` (on the controller, an alias tag or a module) is
-compared by its value: another GUID is `CHANGED`. One the upload alone
-has on the controller is the one Logix Designer gives every project it
-imports without one, so it is `EQUIVALENT-TEXT` with a note. Anywhere
-else, a GUID on one side only is `CHANGED`. The export dates and the
+compared by its value: another GUID is `CHANGED`. Logix gives the
+controller and each alias tag one when it imports a project that states
+none. So one that only the upload has, on the controller or on an alias
+tag, is `EQUIVALENT-TEXT` with a note. A write or download of the whole
+project gives such an alias another GUID; import the controller again to
+record the one it has (`data-exchange-id` in `nautilus.yaml`). A GUID that
+only the project has is `CHANGED`, and so is a module's on one side only. The export dates and the
 project serial number (`ProjectSN`) belong to the export and the
 controller, not the project, and are never compared.
 
@@ -165,6 +168,19 @@ target:
   in no task and not marked, a task file the record does not list, a
   recorded file that is missing, and a `<Program>_…` file the record no
   longer lists.
+- A source-protected routine (one the export holds as `<EncodedData>`)
+  has no file: naut cannot read it. The import lists it as
+  `protected: [Aux]` on its program, counts it ("+ 1 routine
+  source-protected, not carried") and notes it. It may be the main routine.
+  A routine cannot be both `protected:` and have a `file:`. Nothing that
+  routine may name is taken for unused: a tag the program or the controller
+  has stays a tag, and an `en_` helper or a one-shot storage bit is kept as
+  it is. `naut logix write --onto` an upload keeps the routine as the
+  controller has it. A write with no `--onto`, a one-routine write and a
+  download name it and say what they leave out. (The export's shape for a
+  protected routine is assumed, not yet seen.) A naut from before this
+  release refuses such a manifest: `field protected not found in type
+  project.LogixProgram`.
 - The program's own tags are tags of the project named `<Program>_<Tag>`,
   marked `logix: { program: <Program> }` in the tag file. They are compared
   as the program's tags, under their own names, with the value,

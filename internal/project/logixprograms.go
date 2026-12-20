@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"path"
 	"strings"
+
+	"github.com/joyautomation/nautilus/lang/l5x"
 )
 
 // One Logix program, several nautilus programs (target.logix.programs).
@@ -36,6 +38,10 @@ type LogixProgram struct {
 	Dispatcher *LogixDispatcher `yaml:"dispatcher"`
 	// Routines are the program's routines with a file.
 	Routines []LogixRoutine `yaml:"routines"`
+	// Protected are the program's source-protected routines: nothing but
+	// Logix reads them, so they have no file, and a write onto an upload
+	// keeps them as the controller has them. The main routine may be one.
+	Protected []string `yaml:"protected"`
 }
 
 // LogixDispatcher is the FBD main routine that only calls the program's
@@ -111,10 +117,14 @@ func (t *LogixTarget) ProgramOf(file string) (*LogixProgram, *LogixRoutine) {
 // project with any (loading stays lenient, so an editor keeps the tags
 // while the record is being typed).
 func (t *LogixTarget) ProgramProblems(tasks []TaskConfig, tags []TagConfig) []string {
-	if t == nil || len(t.Programs) == 0 {
-		return t.programTagProblems(tags)
+	out := t.programTagProblems(tags)
+	if t == nil {
+		return out
 	}
-	var out []string
+	out = append(out, sameTagProblems(tags)...)
+	if len(t.Programs) == 0 {
+		return out
+	}
 	add := func(f string, a ...any) { out = append(out, "target.logix.programs: "+fmt.Sprintf(f, a...)) }
 	if t.Program != "" || t.Routine != "" {
 		add("give the program's names in programs: only; program: and routine: are for a project of one routine")
@@ -137,10 +147,23 @@ func (t *LogixTarget) ProgramProblems(tasks []TaskConfig, tags []TagConfig) []st
 		if p.Main == "" {
 			add("program %s names no main routine", p.Name)
 		}
-		if len(p.Routines) == 0 {
+		if len(p.Routines) == 0 && len(p.Protected) == 0 {
 			add("program %s lists no routines", p.Name)
 		}
 		names := map[string]bool{}
+		protected := map[string]bool{}
+		protectedMain := false
+		for _, n := range p.Protected {
+			k := strings.ToLower(n)
+			switch {
+			case n == "":
+				add("program %s: protected: a routine has no name", p.Name)
+			case protected[k]:
+				add("program %s: protected: routine %s is listed twice", p.Name, n)
+			}
+			protected[k] = true
+			protectedMain = protectedMain || strings.EqualFold(n, p.Main)
+		}
 		mainHasFile := false
 		for _, r := range p.Routines {
 			k := strings.ToLower(r.Name)
@@ -149,6 +172,9 @@ func (t *LogixTarget) ProgramProblems(tasks []TaskConfig, tags []TagConfig) []st
 				add("program %s: a routine has no name", p.Name)
 			case names[k]:
 				add("program %s: routine %s is listed twice", p.Name, r.Name)
+			}
+			if protected[k] {
+				add("program %s: routine %s is source-protected (protected:) and has a file too", p.Name, r.Name)
 			}
 			names[k] = true
 			if strings.EqualFold(r.Name, p.Main) {
@@ -198,7 +224,7 @@ func (t *LogixTarget) ProgramProblems(tasks []TaskConfig, tags []TagConfig) []st
 					add("program %s: a sheet description names sheet %d, which the main routine does not have (1 to %d)", p.Name, d.Sheet, p.Dispatcher.sheets())
 				}
 			}
-		} else if p.Main != "" && !mainHasFile {
+		} else if p.Main != "" && !mainHasFile && !protectedMain {
 			add("program %s: main routine %s is none of its routines; list it with its file, or add dispatcher: if the writer generates it", p.Name, p.Main)
 		}
 	}
@@ -225,7 +251,41 @@ func (t *LogixTarget) ProgramProblems(tasks []TaskConfig, tags []TagConfig) []st
 			break
 		}
 	}
-	return append(out, t.programTagProblems(tags)...)
+	return out
+}
+
+// sameTagProblems are the tags that are two here and one on the controller:
+// retain_, the import's name for a tag retain, beside a retain written by
+// hand, at controller scope or inside one Logix program's tags.
+func sameTagProblems(tags []TagConfig) []string {
+	var out []string
+	by := map[string]string{} // program and the controller's name, folded -> tag
+	for _, tg := range tags {
+		name, program := tg.Name, ""
+		if tg.Logix != nil && tg.Logix.Program != "" {
+			program = tg.Logix.Program
+			own, ok := ProgramTagName(tg.Name, program)
+			if !ok {
+				continue // reported on its own
+			}
+			name = own
+		}
+		logix := l5x.LogixName(name)
+		k := strings.ToLower(program + "." + logix)
+		prev, dup := by[k]
+		if !dup {
+			by[k] = tg.Name
+			continue
+		}
+		if strings.EqualFold(prev, tg.Name) {
+			continue // one name twice: a duplicate tag anywhere
+		}
+		if program != "" {
+			logix = "program " + program + "'s tag " + logix
+		}
+		out = append(out, l5x.SameName(prev, tg.Name, logix))
+	}
+	return out
 }
 
 // programTagProblems checks each tag that says it is a Logix program's
@@ -243,6 +303,9 @@ func (t *LogixTarget) programTagProblems(tags []TagConfig) []string {
 			for _, q := range t.Programs {
 				found = found || strings.EqualFold(q.Name, p)
 			}
+			// A project of one program, which has no record of programs,
+			// says its Logix name (program:).
+			found = found || len(t.Programs) == 0 && strings.EqualFold(t.Program, p)
 		}
 		if !found {
 			out = append(out, fmt.Sprintf("tag %s: logix.program %s is not a program of target.logix.programs", tg.Name, p))
@@ -256,14 +319,32 @@ func (t *LogixTarget) programTagProblems(tags []TagConfig) []string {
 }
 
 // ProgramTagName is the Logix program tag a nautilus tag named
-// <program>_<Tag> stands for: Tag, and false when the name does not start
-// with the program's name and an underscore.
+// <program>_<Tag> stands for: Tag as the controller has it, and false when
+// the name does not start with the program's name and an underscore.
 func ProgramTagName(name, program string) (string, bool) {
-	pre := program + "_"
-	if len(name) <= len(pre) || !strings.EqualFold(name[:len(pre)], pre) {
-		return "", false
+	return l5x.ProgramTagName(name, program)
+}
+
+// LogixProgramTag is a manifest tag that is a Logix program's own: Name is
+// its name there.
+type LogixProgramTag struct{ Program, Name string }
+
+// LogixProgramTags are the manifest's tags that are a Logix program's own
+// (logix: { program: P }, named <P>_<Tag>), by lower-case name; nil for none.
+func (m *Manifest) LogixProgramTags() map[string]LogixProgramTag {
+	var out map[string]LogixProgramTag
+	for _, t := range m.Tags {
+		if t.Logix == nil || t.Logix.Program == "" {
+			continue
+		}
+		if own, ok := ProgramTagName(t.Name, t.Logix.Program); ok {
+			if out == nil {
+				out = map[string]LogixProgramTag{}
+			}
+			out[strings.ToLower(t.Name)] = LogixProgramTag{Program: t.Logix.Program, Name: own}
+		}
 	}
-	return name[len(pre):], true
+	return out
 }
 
 func (d *LogixDispatcher) sheets() int {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -423,20 +424,27 @@ func reportBody(rep *deploy.Report, started time.Time) map[string]any {
 	if rep.Applied == deploy.Download {
 		body["resets"] = resets(rep)
 		body["valuesKept"] = valuesKept(rep)
+		if rep.Values != nil && len(rep.Values.ByName) > 0 {
+			// Counted in valuesKept: the ones whose values went by the
+			// members' names, with why and what that leaves out, as the
+			// plan has it.
+			body["valuesByName"] = rep.Values.ByName
+		}
 	}
 	return body
 }
 
 // resets are the tags whose values a download put back to the project's,
 // each with its reason, and the Add-On Instruction instances whose locals
-// it started at a new definition (their parameters kept); valuesKept counts the ones it kept, -1 when the
+// it started at a new definition (their parameters kept), and the inputs it
+// took from an old rung's literal; valuesKept counts the ones it kept, -1 when the
 // values were not kept at all (an online edit, or a download asked to
 // reset them).
 func resets(rep *deploy.Report) []string {
 	if rep.Values == nil || rep.Applied != deploy.Download {
 		return []string{}
 	}
-	return append(append([]string{}, rep.Values.Reset...), rep.Values.Fresh...)
+	return slices.Concat([]string{}, rep.Values.Reset, rep.Values.Fresh, rep.Values.Inputs)
 }
 
 func valuesKept(rep *deploy.Report) int {

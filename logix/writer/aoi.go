@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/joyautomation/nautilus/lang/fbcatalog"
+	"github.com/joyautomation/nautilus/lang/l5x"
 	"github.com/joyautomation/nautilus/lang/ld"
 	"github.com/joyautomation/nautilus/lang/st"
 	"github.com/joyautomation/nautilus/logix/pragma"
@@ -21,8 +22,10 @@ import (
 // tag of the AOI's type.
 //
 // A ladder call `inst:Block(Pin := tag, ...)` becomes the instruction
-// `Block(inst,in1,in2,...)` with the inputs as operands in declaration
-// order. The semantics that need a rule:
+// `Block(inst,in1,in2,...)` with an operand per Required parameter and
+// InOut, in declaration order (an input marked `@logix required: false` has
+// none, and an output marked required is one). The semantics that need a
+// rule:
 //
 //   - Logix skips an AOI whose rung-in is false; nautilus runs the block
 //     every scan with its power pin false. So the call always sits at the
@@ -32,7 +35,10 @@ import (
 //     BOOL VAR_OUTPUT) as XIC(inst.Out), or from the condition tag when
 //     the block has no BOOL output.
 //   - `Out => tag` is a copy rung after the call (OTE for a BOOL, MOVE
-//     otherwise).
+//     otherwise). Logix skips a bare call (an ENO marked enable-out) while
+//     its rung-in is false, and nautilus then leaves the tag alone: the
+//     copy rung holds it too (l5x.OutputCopy). A copy that could not copy
+//     this call is refused (copyAfter, calledAgain).
 //   - VAR_EXTERNAL inside a block has no Logix equivalent (an AOI cannot
 //     reach a controller tag) and is refused; promote it to a parameter.
 //
@@ -49,6 +55,15 @@ type aoiDef struct {
 	Rungs    []rungOut // ladder body
 	Lines    []string  // ST body
 	ST       bool
+	// tree is the body as the tree writes it, and own the lowering that
+	// wrote it (with the block's source text and name): the body's own text
+	// is checked against the tree again once both are renamed (recheckBody).
+	tree          []string
+	own           *lowered
+	ownSrc        string
+	ownName       string
+	ownSrcComment bool
+	ownLine       int
 	// enableOut: power leaves a call on the definition's EnableOut, so the
 	// call is bare in the rung (finishEnableOut).
 	enableOut bool
@@ -76,6 +91,9 @@ type aoiParam struct {
 	AOI *aoiDef
 	// Str marks a string (strings.go): a structure on Logix, so InOut.
 	Str bool
+	// Desc is the parameter's Logix description: its declaration's trailing
+	// comment (declDescription).
+	Desc string
 	// IEC is the declared type (TIME for a DINT of milliseconds); Init
 	// the declared initial value's text, "" for none.
 	IEC  string
@@ -113,20 +131,65 @@ func (a *aoiDef) paramNames(usage string) string {
 	return strings.Join(names, ", ")
 }
 
-// isRequired says a Logix ST call of the block binds the parameter: a
-// required Input, an InOut (always) or a required Output, as an operand
-// in the definition's order. Any other parameter is left to the
-// instance's own value (measured on a v38 controller: a call with one
-// operand more or fewer fails the build, RxSTX_E_LESS_OPERANDS and
-// RxSTX_E_MORE_OPERANDS).
+// isRequired says a Logix call of the block, ladder or ST, passes an
+// operand for the parameter (l5x.TakesOperand).
 func (p *aoiParam) isRequired() bool {
-	switch {
-	case p.Usage == "InOut":
-		return true
-	case p.required != nil:
-		return *p.required
+	req := p.Usage == "Input"
+	if p.required != nil {
+		req = *p.required
 	}
-	return p.Usage == "Input"
+	return l5x.TakesOperand(p.Usage, req)
+}
+
+// reimport is a hint for a call of a block with as many Inputs a call leaves
+// out as Outputs it passes: an earlier import took the operands for the wrong
+// parameters, and their count did not show it. It named no Required output
+// (the => bindings are in args), and following another offer would keep the
+// misread operands, so the hint comes first.
+func (a *aoiDef) reimport(args string) string {
+	for _, arg := range splitArgs(args) {
+		if pin, _, isOut, _ := splitBinding(arg); isOut && a.param(pin) != nil && a.param(pin).isRequired() {
+			return ""
+		}
+	}
+	left, passed := 0, 0
+	for i := range a.Params {
+		switch p := &a.Params[i]; {
+		case p.Usage == "Input" && !p.isRequired():
+			left++
+		case p.Usage == "Output" && p.isRequired():
+			passed++
+		}
+	}
+	if left == 0 || left != passed {
+		return ""
+	}
+	return "if an earlier naut imported this program, import it again and change nothing here: it read the operands of such a call for the wrong parameters. Otherwise: "
+}
+
+// callRe finds a function call in a value: few have a Logix expression form.
+var callRe = regexp.MustCompile(`[A-Za-z0-9_]\s*\(`)
+
+// setAhead is how to give an input a call has no operand for the value val:
+// a rung ahead of the call, with a coil for a BOOL (Logix's MOVE takes none),
+// else an assignment.
+func (p *aoiParam) setAhead(inst, val string) string {
+	ref := inst + "." + p.Name
+	if p.DataType != "BOOL" && callRe.MatchString(val) {
+		return "compute it on a rung ahead of the call and store it in " + ref
+	}
+	rung := val + " ( " + ref + " )"
+	switch {
+	case p.DataType != "BOOL":
+		rung = "{ " + ref + " := " + val + " }"
+	case strings.EqualFold(val, "TRUE") || val == "1":
+		rung = "( " + ref + " )"
+	case strings.EqualFold(val, "FALSE") || val == "0":
+		rung = "( R " + ref + " )"
+	case !isRef(strings.TrimPrefix(val, "/")):
+		rung = "contacts for " + val + " and then ( " + ref + " )"
+	}
+	return "set it on a rung ahead of the call, " + rung
 }
 
 func (a *aoiDef) param(name string) *aoiParam {
@@ -166,7 +229,7 @@ func (lw *lowered) resolveAOI(name string, line int) (*aoiDef, bool) {
 		return nil, false
 	}
 	if pf, has := lw.aoiPragma(src, name); has {
-		if !lw.checkPragmaFor(pf, "", "block "+name, true, false, "revision", "vendor", "class", "description", "created-by", "created-date", "edited-by", "edited-date", "software-revision") {
+		if !lw.checkPragmaFor(pf, "", "block "+name, true, false, "revision", "vendor", "class", "description", "created-by", "created-date", "edited-by", "edited-date", "software-revision", "not-carried") {
 			return nil, false
 		}
 		a.revision, a.vendor, a.class = pf.Revision, pf.Vendor, pf.Class
@@ -242,7 +305,7 @@ func (lw *lowered) libs() *libIndex {
 // parent's types and options.
 func (lw *lowered) child(name string, vars []ld.VarDecl) *lowered {
 	c := &lowered{model: &ld.Model{Name: name}, opts: lw.opts, vars: map[string]ld.VarDecl{},
-		presetVars: map[string]bool{}, genNames: map[string]string{}, types: lw.types, rawTypes: lw.rawTypes, typeSrc: lw.typeSrc, enums: lw.enums, structTypes: lw.structTypes,
+		presetVars: map[string]bool{}, computedIdx: map[string]bool{}, genNames: map[string]string{}, types: lw.types, rawTypes: lw.rawTypes, typeSrc: lw.typeSrc, enums: lw.enums, structTypes: lw.structTypes,
 		aois: lw.aois, inAOI: true, st: lw.st, libIx: lw.libs(), clocks: map[string]bool{}, clockUsed: map[string]bool{},
 		strTypes: lw.strTypes, usedStr: lw.usedStr, root: lw.top()}
 	c.opts.Program = name
@@ -269,6 +332,7 @@ func (c *lowered) aoiParams(block string, vars []ld.VarDecl, line int) ([]aoiPar
 	var params []aoiParam
 	good := true
 	blockSrc, _ := c.blockSource(block)
+	cs := fbcatalog.NewCommentSrc(blockSrc)
 	for _, v := range vars {
 		sec := strings.ToUpper(v.Section)
 		switch sec {
@@ -286,8 +350,9 @@ func (c *lowered) aoiParams(block string, vars []ld.VarDecl, line int) ([]aoiPar
 				}
 				c.declAttrs = &pf
 			}
+			c.declName, c.declDesc = strings.ToLower(v.Name), c.declDescription(cs, vars, v)
 			c.declare(v)
-			c.declAttrs = nil
+			c.declName, c.declDesc, c.declAttrs = "", "", nil
 			continue
 		case "VAR_EXTERNAL":
 			c.diag(ruleFunctionBlock, v.Line, "", "block %s: VAR_EXTERNAL %s has no Logix equivalent (an Add-On Instruction cannot reach a controller tag); promote it to a VAR_INPUT or VAR_IN_OUT", block, v.Name)
@@ -302,7 +367,7 @@ func (c *lowered) aoiParams(block string, vars []ld.VarDecl, line int) ([]aoiPar
 			good = false
 			continue
 		}
-		p := aoiParam{Name: v.Name, Init: strings.TrimSpace(v.Init)}
+		p := aoiParam{Name: v.Name, Init: strings.TrimSpace(v.Init), Desc: c.declDescription(cs, vars, v)}
 		typ := strings.TrimSpace(v.Type)
 		if m := arrayRe.FindStringSubmatch(typ); m != nil {
 			lo, hi := atoiSafe(m[1]), atoiSafe(m[2])
@@ -535,17 +600,34 @@ func (lw *lowered) aoiFromST(name, src string, line int) (*aoiDef, bool) {
 	c.blockAllows(name, src)
 	c.cs = &constScope{file: prog, blocks: blocks, libs: libs}
 	params, ok := c.aoiParams(name, vars, line)
+	// The body goes out as its own text where that says what the tree says,
+	// as a program's does (stsource.go).
 	w := &stWriter{lw: c}
+	if !lw.opts.TreeSTBlocks {
+		w.src = newFBSource(src, prog, decl)
+	}
 	stmts := decl.Statements
 	if hasEnableOut(params) && len(stmts) > 0 && isENOPresetST(stmts[0]) {
+		if w.src != nil {
+			var next st.Statement
+			if len(stmts) > 1 {
+				next = stmts[1]
+			}
+			w.src.skip(stmts[0], next)
+		}
 		stmts = stmts[1:] // the importer's `ENO := TRUE;`
 	}
 	w.block(stmts, 0)
+	lines := w.finishSource(name, src)
 	lw.takeBlocksOf(c)
 	if !ok || len(c.diags) > 0 {
 		return nil, false
 	}
-	a := &aoiDef{Name: name, Params: params, Locals: append(c.ctrlTags, c.progTags...), Lines: w.lines, ST: true}
+	a := &aoiDef{Name: name, Params: params, Locals: append(c.ctrlTags, c.progTags...), Lines: lines, ST: true}
+	if w.src != nil {
+		a.tree, a.own, a.ownSrc, a.ownName, a.ownSrcComment = w.tree, c, src, name, len(w.src.coms) > 0
+		a.ownLine = 1 + strings.Count(src[:w.src.b0], "\n")
+	}
 	a.finishEnableOut()
 	_, a.powerOut = powerPins(a.Params)
 	return a, true
@@ -603,9 +685,32 @@ func (a *aoiDef) finishEnableOut() {
 	for i := range a.Rungs {
 		a.Rungs[i].Text = sub(a.Rungs[i].Text)
 	}
-	for i := range a.Lines {
-		a.Lines[i] = sub(a.Lines[i])
+	rename := func(l []string) []string {
+		if len(l) == 0 {
+			return l
+		}
+		return strings.Split(renameENO(strings.Join(l, "\n")), "\n")
 	}
+	a.Lines, a.tree = rename(a.Lines), rename(a.tree)
+}
+
+// renameENO spells every name ENO in ST text EnableOut, as a token: a
+// comment or a string that says ENO is left alone, and so is a member of
+// that name (`x.ENO`).
+func renameENO(text string) string {
+	var b strings.Builder
+	at := 0
+	toks := st.Lex(text)
+	for i, t := range toks {
+		if t.Type != st.TokenIdent || !strings.EqualFold(t.Literal, "ENO") || i > 0 && toks[i-1].Type == st.TokenDot {
+			continue
+		}
+		b.WriteString(text[at:t.Off])
+		b.WriteString("EnableOut")
+		at = t.End
+	}
+	b.WriteString(text[at:])
+	return b.String()
 }
 
 // powerPins picks the pins a ladder rung's power enters and leaves on,
@@ -634,7 +739,7 @@ func powerPins(params []aoiParam) (in, out string) {
 // aoiCall lowers a ladder call of a user block: a helper rung for the
 // condition when the block takes power, the instruction with its
 // operands, copy rungs for output bindings. It returns the instruction
-// text and the continuation contact.
+// text and the continuation contact. partsBefore is the rung's text so far.
 func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top, railEnd bool) (text, cont string, bare, ok bool) {
 	a, ok := c.lw.resolveAOI(e.Type, c.r.Line)
 	if !ok {
@@ -653,8 +758,12 @@ func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top, railEnd bool)
 		c.lw.diag(ruleFBNoOutput, c.r.Line, c.r.Name, "%s:%s ends the rung but %s has no VAR_OUTPUT, and Logix needs an output instruction at the right rail; give %s a VAR_OUTPUT (it can stay unwired) or put a coil after the call", e.Inst, e.Type, e.Type, e.Type)
 		return "", "", false, false
 	}
-	bound := map[string]string{}
-	var captures []rungOut
+	bound := map[string]string{} // own value for an input with no operand
+	type capture struct {
+		p      *aoiParam
+		target string
+	}
+	var captures []capture
 	for _, arg := range splitArgs(e.Args) {
 		pin, val, isOut, ok := splitBinding(arg)
 		if !ok {
@@ -675,16 +784,28 @@ func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top, railEnd bool)
 			if !ok {
 				return "", "", false, false
 			}
-			if p.DataType == "BOOL" {
-				captures = append(captures, rungOut{Text: "XIC(" + e.Inst + "." + p.Name + ")OTE(" + target + ")", Source: c.r.Name, Line: c.r.Line})
-			} else {
-				captures = append(captures, rungOut{Text: "MOVE(" + e.Inst + "." + p.Name + "," + target + ")", Source: c.r.Name, Line: c.r.Line})
+			if p.isRequired() {
+				if first, twice := bound[strings.ToLower(p.Name)]; twice {
+					c.lw.diag(ruleFBPin, c.r.Line, c.r.Name, "%s:%s: output %s is Required, so a Logix call stores it in one tag, and this one names two, %s and %s; keep one, and copy %s.%s to the other on a rung after the call", e.Inst, e.Type, p.Name, first, target, e.Inst, p.Name)
+					return "", "", false, false
+				}
+				bound[strings.ToLower(p.Name)] = target // the call stores it
+				continue
 			}
+			captures = append(captures, capture{p, target})
 			continue
 		}
 		if p.Usage == "Output" {
 			c.lw.diag(ruleFBPin, c.r.Line, c.r.Name, "%s:%s: %s is an output; capture it with =>", e.Inst, e.Type, pin)
 			return "", "", false, false
+		}
+		if own := e.Inst + "." + p.Name; !p.isRequired() {
+			if !strings.EqualFold(strings.TrimSpace(val), own) {
+				c.lw.diag(ruleFBPin, c.r.Line, c.r.Name, "%s%s:%s: input %s is not Required, so a Logix call has no operand for it; %s, or mark it required, and every Logix call of %s then passes it", a.reimport(e.Args), e.Inst, e.Type, p.Name, p.setAhead(e.Inst, strings.TrimSpace(val)), e.Type)
+				return "", "", false, false
+			}
+			bound[strings.ToLower(p.Name)] = own
+			continue
 		}
 		operand, ok := c.operand(val, ld.Element{Fn: e.Type, Args: e.Args})
 		if !ok {
@@ -720,13 +841,25 @@ func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top, railEnd bool)
 			}
 		}
 	}
+	if powerIn != "" && !a.param(powerIn).isRequired() {
+		keep := ""
+		if !strings.EqualFold(powerIn, "EN") {
+			keep = fmt.Sprintf(", or bind %s := %s.%s to leave it at its own value", powerIn, e.Inst, powerIn)
+		}
+		c.lw.diag(ruleFBPin, c.r.Line, c.r.Name, "%s%s:%s: the rung's power drives input %s, which is not Required, so a Logix call has no operand for it; mark it required%s", a.reimport(e.Args), e.Inst, e.Type, powerIn, keep)
+		return "", "", false, false
+	}
 	enable := ""
 	if powerIn != "" {
 		if len(partsBefore) == 0 && top {
 			enable = "1"
 		} else {
-			en := "en_" + sanitizeIdent(c.r.Name) + "_" + sanitizeIdent(e.Inst)
-			c.lw.genTag(en, c.r.Line, c.r.Name)
+			en := "en_" + sanitizeIdent(enRung(c.r)) + "_" + sanitizeIdent(e.Inst)
+			marker := ""
+			if n := pragma.EnRung(c.r.Comment); n != "" {
+				marker = pragma.EnRungMarker(n)
+			}
+			c.lw.genTagMarked(en, c.r.Line, c.r.Name, marker)
 			c.pre = append(c.pre, rungOut{Text: join(partsBefore, top) + "OTE(" + en + ")", Source: c.r.Name, Line: c.r.Line})
 			enable = en
 		}
@@ -737,11 +870,18 @@ func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top, railEnd bool)
 	}
 	operands := []string{e.Inst}
 	for _, p := range a.Params {
+		if !p.isRequired() {
+			continue
+		}
 		switch p.Usage {
 		case "Input":
 			v, ok := bound[strings.ToLower(p.Name)]
 			if !ok {
-				v = "0"
+				// IEC keeps an input a call leaves out at its last value, and
+				// Logix stores every operand into its parameter: the operand
+				// is the instance's own parameter, which stores it back
+				// unchanged (not 0, which would write one, #1977).
+				v = e.Inst + "." + p.Name
 			}
 			operands = append(operands, v)
 		case "InOut":
@@ -751,9 +891,22 @@ func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top, railEnd bool)
 				return "", "", false, false
 			}
 			operands = append(operands, v)
+		case "Output":
+			v, ok := bound[strings.ToLower(p.Name)]
+			if !ok {
+				c.lw.diag(ruleFBPin, c.r.Line, c.r.Name, "%s%s:%s: output %s is Required, so a Logix call must name a tag for it; add %s => a tag", a.reimport(e.Args), e.Inst, e.Type, p.Name, p.Name)
+				return "", "", false, false
+			}
+			operands = append(operands, v)
 		}
 	}
-	c.post = append(c.post, captures...)
+	bare = a.enableOut && powerIn == ""
+	held := bare && c.stopsPower(partsBefore)
+	for _, cp := range captures {
+		if !c.copyAfter(e, cp.p.Name, cp.target, l5x.OutputCopy(e.Inst, cp.p.Name, cp.target, cp.p.DataType == "BOOL", held)) {
+			return "", "", false, false
+		}
+	}
 	text = e.Type + "(" + strings.Join(operands, ",") + ")"
 	switch {
 	case a.enableOut:
@@ -764,10 +917,57 @@ func (c *rungCtx) aoiCall(e ld.Element, partsBefore []string, top, railEnd bool)
 	case enable != "" && enable != "1":
 		cont = "XIC(" + enable + ")"
 	}
-	return text, cont, a.enableOut && powerIn == "", true
+	return text, cont, bare, true
+}
+
+// stopsPower reports that the Logix text of a rung so far can keep its power
+// from what follows (l5x.StopsPower, which the importer asks too).
+func (c *rungCtx) stopsPower(parts []string) bool {
+	terms, err := l5x.ParseRung(join(parts, true) + ";")
+	return err != nil || l5x.StopsPower(terms, func(in *l5x.Instr) (stops, isCall bool) {
+		a := c.lw.aois[strings.ToLower(in.Mnemonic)]
+		return a != nil && (a.enableOut || a.powerOut != ""), a != nil
+	})
+}
+
+// copyAfter adds the rung that copies e's output out to target. Those rungs
+// run after the whole rung (post), so a ( RETURN ) on it would skip them.
+func (c *rungCtx) copyAfter(e ld.Element, out, target, text string) bool {
+	returns := false
+	c.r.EachCoil(func(e ld.Element) { returns = returns || e.Mode == "RETURN" })
+	if returns {
+		c.lw.diag(ruleFBPin, c.r.Line, c.r.Name, "%s:%s: the rung that copies %s to %s runs after this one, and this one ends in ( RETURN ), so the controller would not copy it on the scan that returns; put the ( RETURN ) on a rung of its own", e.Inst, e.Type, out, target)
+		return false
+	}
+	c.copies = append(c.copies, outCopy{e.Inst, out, target})
+	c.post = append(c.post, rungOut{Text: text, Source: c.r.Name, Line: c.r.Line})
+	return true
+}
+
+// calledAgain refuses a second call of an instance whose output the rung
+// already copies: the copy runs after both calls.
+func (c *rungCtx) calledAgain(e ld.Element) bool {
+	for _, cp := range c.copies {
+		if strings.EqualFold(cp.inst, e.Inst) {
+			c.lw.diag(ruleFBPin, c.r.Line, c.r.Name, "%s:%s is called again later on this rung, and the rung that copies %s to %s runs after both calls, so it would copy the last call's value; give the second call an instance of its own, or a rung of its own", e.Inst, e.Type, cp.out, cp.target)
+			return true
+		}
+	}
+	return false
 }
 
 func (lw *lowered) blockSourceMissing(name string) bool {
 	src, _ := lw.blockSource(name)
 	return src == ""
+}
+
+// recheckBody checks the block's finished text against the tree's once both
+// are renamed (EnableOut, the controller's names), as a program's is
+// (recheckST), and falls back to the tree's where they differ.
+func (a *aoiDef) recheckBody() {
+	if a.own == nil || stCheckSame(a.Lines, a.tree) {
+		return
+	}
+	a.Lines = a.tree
+	a.own.warnSTSource(a.ownName, a.ownLine, a.ownSrcComment, a.ownSrc)
 }

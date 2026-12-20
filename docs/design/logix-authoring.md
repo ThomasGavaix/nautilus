@@ -119,6 +119,16 @@ Names: Logix tag names are limited to 40 characters and must start with a
 letter or underscore, which nautilus identifiers already satisfy except for length;
 check-time enforcement.
 
+A name that is an IEC keyword is the one case where the project's spelling is
+not the controller's: the import writes `Retain` as `Retain_` (`l5x.Ident`),
+and the writer takes the underscore off (`l5x.LogixName`). It does so once, at
+the end of the lowering (`namesForLogix`, `logix/writer/logixnames.go`): what
+runs before speaks the project's names, which a diagnostic shows and the
+manifest is looked up by, and what runs after speaks the controller's. The FBD
+writer keeps its own tables in the project's names and translates where it
+emits. Logix takes no name that ends in an underscore, so the mapping loses
+nothing. The seven words Logix reads as an operator or a literal stay refused.
+
 ## 5. Verification: the part that makes this maintainable
 
 The objection to the writer was never "it can't be built". It was "it can't
@@ -810,10 +820,17 @@ and arrays (a scalar is refused with the rule's name); `VAR` as local
 tags; the body as the `Logic` routine through the same lowering as a
 program, so a timer, a counter and an edge inside a block get the same
 rewrites and generated names. A call `inst:Block(In := x, …, Out => y)`
-is the instruction `Block(inst,x,…)` at the head of its rung — every
-unbound BOOL input, or `EN`, is the power-in, and a call with a rung
+is the instruction `Block(inst,x,…)` at the head of its rung, with an
+operand for each Required input and output and each InOut in declaration
+order (`l5x.TakesOperand` says which; the importer and the deploy read the
+list from a definition with `l5x.CallParams`, and a test ties the writer's own
+to it) — `EN`, or
+the first unbound BOOL input, is the power-in, any other input the call
+leaves out is the instance's own parameter (`inst.In`, which stores its
+value back unchanged; measured on a v38 controller, #1977), and a call with a rung
 condition in front of it moves to a helper rung so the instruction sits
-first — with one copy rung per `=>` binding. `VAR_EXTERNAL` inside a
+first — with one copy rung per `=>` binding (`l5x.OutputCopy`; a call the
+controller can skip holds its targets by its stored `EnableIn`). `VAR_EXTERNAL` inside a
 block is refused (an AOI sees only its parameters). The L5X reader's
 `LogicOf` includes AOI definitions, so drift and the deploy diff see a
 changed block, and a changed definition forces a download: Logix does
@@ -929,7 +946,28 @@ after the count to `R := cond`; the DN-headed continuation after a TOF or
 CTU back onto the block's rung; the `en_` helper rung back to the AOI
 call's condition (a refused call rung takes its helper with it: both are
 kept as comments, `enable-helper` the helper's reason); the capture rung `XIC(c.DN)OTE(x)` after a folded
-reset to `Q => x`. People's idioms the writer never emits map too: a
+reset to `Q => x`. Such a helper folds only where the writer puts it, so
+it comes back in its place. A RES with a condition folds as the reset of
+one call: a counter's right after its CTU rung (the CTU ending it) and
+the rungs that continue it, ahead of a copy of its done bit, where it is
+the one RES of a counter one block rung runs or each CTU rung of the
+counter has its own; a timer's on the rung right ahead of the rung of the one TON that
+runs it, or of the rung that rung continues. A MOVE onto a preset folds
+right ahead of its block's rung, or of the rung that rung continues,
+where it is the one write of a preset one block rung takes, or a literal
+one on an element of an array run at a computed index, where each call's
+MOVE folds into that call. The import folds one level: a block on a rung
+that itself continues another is placed as a head of its own. Any other
+RES stays a comment, with its reason, and the routine is not complete.
+Any other MOVE onto the preset of a plain timer or counter, or of an
+element at a literal index of an array no call runs at a computed index,
+is a rung that sets the instance's preset variable; one onto an element
+at a computed index or a member, or onto an element of an array a call
+runs at a computed index, stays a comment with its reason. A block call
+on an element of such an array that no MOVE right ahead of it folds into
+stays a comment too: it runs on whatever preset the element holds, and
+the writer would set that preset with a MOVE ahead of the call. People's
+idioms the writer never emits map too: a
 one-shot at the head of a leg of the rung's first branch is `+x` (and
 the writer now inlines ONS there as well); a one-shot of the whole
 condition driving one OTE is the `( P x )` coil — **edge coils joined
@@ -1074,7 +1112,12 @@ in Logix's expression spelling (`SQRT`→`SQR`, `TRUNC`→`TRN`, `EXPT`→`**`,
 TIME literals as milliseconds); a compare with an expression operand is a
 `CMP`. `MOD`, `NEG`, `SQR`, `XPY` exist as instructions too, but no export
 in the corpus carries them, so those shapes go through `CPT`, which the
-corpus does (the mnemonic allowlist rule from Phase A). Refused by rule
+corpus does (the mnemonic allowlist rule from Phase A). An import marks the
+box it read where the shape names another one (`(* @logix CPT *)`, `CLR`,
+`NEG`, `MOD`; 2026-12-19), and the writer gives that one back while it states
+the value: the mark is the controller's own mnemonic, so it needs no entry in
+the corpus. `SQR` and `XPY` are not marked: Logix Designer v36 renamed them
+(`SQRT`, `EXPT`), so the name depends on the version. Refused by rule
 (`logix/data-op`): an assignment of a comparison or boolean (drive the
 BOOL with a coil), and functions Logix cannot spell (MIN, MAX, LIMIT, SEL,
 MUX, strings, shifts). The round-trip comparator checks both.
@@ -1105,10 +1148,32 @@ report.
 
 "Restructured" is the compound one-shot: one Logix rung becomes two
 nautilus rungs with a pulse tag, equivalent and not byte-identical; every
-other complete routine re-emits the export's rung text. (Since 2026-12 that
-rung keeps its Logix text instead, and every ONS the import lowers names
-its storage bit in the rung's header, `@logix ONS x=st`: the writer gives
-the ONS back on that bit and adds no tag.)
+other complete routine re-emits the export's rung text. (Since 2026-12
+every ONS the import lowers names its storage bit in the rung's header,
+`@logix ONS x=st`: the writer gives the ONS back on that bit and adds no
+tag. The compound one-shot stays one rung: the condition drives
+`st_trig:R_TRIG()`, an instance with no Logix tag, and the rest of the rung
+runs on its Q. The importer asks the writer for each such rung's text and
+keeps the Logix text unless it is the export's own, byte for byte. The
+storage bit of an edge the writer made, `rt_<rung>_<x>`, is named after
+the nautilus rung, which an import names `r<number>`; when the export's
+bits name another rung, the header says which, `@logix edge-rung nested`,
+and the writer names them as the export does. A marker that would give a
+bit the name another rung's bit takes (the export's `rt_r3_x_2` on rung 3,
+its one edge, and `rt_r3_x` on rung 6) is left off the later rung, whose
+bits are then named after it; the writer refuses two edges on one bit by
+name, and names the marker when one is there. The enable helper of an
+Add-On Instruction call behind a condition, `en_<rung>_<inst>`, is named
+after the nautilus rung too: the import folds the writer's helper rung into
+the call only when nothing in its scope names the helper but its coil and
+the call, its tag is declared as the writer declares one (a base BOOL of
+the program, Read/Write, or of the block, None; not constant, no
+description; its value is not looked at) and its rung has no comment (any other `en_`
+tag is the program's, its coil rung kept and the call binding it by name),
+and when the export's helper names another rung
+the call's header says which, `@logix en-rung start`, written only where
+the name would otherwise change. The two markers can name different rungs
+in one header; a copied rung's clash names its en-rung marker.)
 
 **Measured on Echo:** the `data` conformance project (an ADD per edge, a
 CPT scaling and an ABS, MUL/SUB, a CMP, boxes in parallel legs, a
@@ -1278,8 +1343,11 @@ it. `nautilus` adds nothing; `siemens` and `codesys` are accepted and
 empty. The first `logix` block is **`TONR`** — a TON with a `Reset` pin,
 the `RES(t)` idiom: the writer emits `<Reset>RES(t)` ahead of the timer's
 rung (ladder) or `t.Reset := NOT(IN) OR (Reset)` with `TONR(t)` (ST); the
-importer folds `XIC(x)RES(t)` on a TON-run timer into `t:TONR(Reset :=
-x)` and sets `dialect: logix` in the manifest it writes.
+importer folds `XIC(x)RES(t)` right ahead of the rung of the one TON
+that runs the timer, or of the rung that rung continues, into
+`t:TONR(Reset := x)` and sets `dialect: logix`
+in the manifest it writes (a RES elsewhere stays a comment: other rungs
+would see the timer at another point of the scan).
 
 **Built: tag aliases.** A manifest tag may carry `alias:` — the Logix
 alias tag's target, how a Logix program names a rack point or another
@@ -1954,7 +2022,8 @@ The rule:
   the locals are in the packed L5K form alone. So the instance keeps its
   Decorated data: its parameters are the controller's, its locals start
   at the new definition (accumulators included). Presets are compared as
-  numbers, a nested AOI's locals included; other local initial values are
+  numbers, a nested AOI's locals included, each nested AOI with the one in its
+  place on the controller, whatever its name there; other local initial values are
   not compared. Reported as "parameters kept, locals start at the new
   definition (Delay's local t1.PRE 5000 → 2000)". No Decorated form, or
   one naming a local: reset whole, reported. Echo (v38 emulator, two
@@ -1965,8 +2034,64 @@ The rule:
   of structures, as a tag's is (the writer once wrote one structure,
   which Studio refused to import, so such a block could not be
   deployed).
+- **an AOI input the source leaves out, holding an old rung's literal**
+  (#1977, `heldinput.go`): the writer once passed a literal 0 there, which
+  the controller stored on every scan, and the new rung (`inst.In`) would
+  keep it for good. The download sends the project's value instead, only
+  when every running ladder call of the instance passes that same literal,
+  one of those calls is certain to be scanned on every scan, the stored
+  value equals it and the parameter's type is unchanged. Certain to be
+  scanned: the call is the first thing on its rung; its routine is the
+  program's main routine, or one the main routine calls by a JSR that is
+  first on its rung; neither holds a JMP, TND, MCR, RET or AFI, a rung that
+  does not parse or an edit not yet assembled; and the program is enabled
+  and scheduled in a continuous or periodic task that is not inhibited. One
+  plan line each, in the plan token, read back by the verify (in Program
+  mode, before Run). Anything less certain (two literals, a value
+  somebody wrote, the instance used whole elsewhere, by an ST or FBD call,
+  a COP or an alias, a running definition with an input that is not
+  required or an output that is, whose operands do not say whose they are)
+  is kept and named. An online edit and a download
+  `--onto` a recorded project write no such value: they name each one.
+  After such an online edit the running rung passes no literal, so a later
+  download has nothing to tell the value by and keeps it. Not looked at: an
+  instance that is another block's local (its data is in the packed form
+  alone), which keeps its value with no line.
+- **by name, when the type is packed otherwise** (`packing.go`): two sides
+  can have the same visible members at other places of the packed L5K form,
+  when a `@logix bit` number was edited, the type was packed anew in
+  Studio after the import, or the project states no bits. The SDK applies
+  the packed form first and the Decorated form over it, member by member
+  (v38). Under another packing the first is wrong: it fails the import
+  when the hosts differ in number, and leaves a value on another bit where
+  nothing names it. So such a tag is sent with the Decorated form alone,
+  and the plan says "2 kept by name: Panel is packed otherwise than on the
+  controller (p1, p2)". That text is exact for what it names: 10,000 REALs
+  and LREALs (NaN and infinity included) and 800 LINTs went through it
+  bit for bit, as did 308 of 310 random strings, every radix, a PID, and
+  members with ExternalAccess None. Left out, and said on the line: the
+  status bits of a TIMER, COUNTER or CONTROL that have no name, and a
+  string's characters past its length. An Add-On Instruction instance
+  with such a type in a local keeps its parameters, and its locals start
+  at the definition, as for a changed preset above. The types are compared
+  local by local, so a local whose type was renamed and repacked at once is
+  seen too. A source-protected block does not show whether it stores a type
+  it uses, so an instance of one that uses such a type goes the same way: its
+  parameters by name, when the export shows every one, of the same type, and
+  no other (the block may be another revision there; `EnableIn` and
+  `EnableOut` say nothing of that), and no locals. Not
+  measured: that Logix then starts those at the definition. The plan also
+  names each type the download writes over with another layout ("data type
+  Panel: packed otherwise than on the controller"), since the count of logic
+  differences does not have it.
 - **reset, with the reason reported:** type, dimensions or definition
-  changed; constant in the project; no data in the upload.
+  changed; constant in the project; no data in the upload. Also a type
+  packed otherwise whose Decorated form does not hold the whole value: a
+  hidden member that holds no bits (on either side), a visible one that does, an Add-On
+  Instruction inside the structure, a type of Logix's own that was not
+  measured, or a text the SDK writes and does not read back (a date out of
+  range, a string with `]]>` in it). The line ends "so its running value is
+  lost".
 - **new:** only in the project, at its initial value. **Dropped:** only on
   the controller; reported, removed by the download.
 
@@ -1986,7 +2111,7 @@ added): 1 m 57 s to verified, against 2 m 0 s before.
 | `naut logix deploy --download --yes --program-mode` of a changed project: a new rung, a new tag `NewSP` (init 7), `SpareSP` DINT → REAL (init 5.0), the timer's `PT` 30 s → 45 s | "tag values: 11 kept from the controller, 1 reset to the project's value (SpareSP: DINT → REAL), 1 new (NewSP)"; verified in 1 m 57 s |
 | read back over EtherNet/IP | HiLevelSP 72.5, Pump1.Speed 55.5, Pump1.Status.Mode 3, LevelLog[2] 12.25, counter ACC 17 (PRE 1000): kept. SpareSP 5.0: reset. NewSP 7: initial. Timer PRE 45000: the project's |
 | Run, StartPB pulsed | RunCmd sealed in, the counter counted on from the kept 17 to 18, Pump1.Run on (from the kept speed), the scan counter counting |
-| download from the editor endpoint (`POST /api/logix/deploy`, Switch to Program Mode) of the project rewritten in ST, after writing HiLevelSP 66, SpareSP 9.5, NewSP 12 | "11 kept, 2 reset (MainProgram.RunTmr: TIMER → FBD_TIMER; MainProgram.Starts: COUNTER → FBD_COUNTER)"; done event `valuesKept: 11` and the two `resets`; HiLevelSP 66, SpareSP 9.5, NewSP 12, Pump1 and LevelLog read back kept |
+| download from the editor endpoint (`POST /api/logix/deploy`, Switch to Program Mode) of the project rewritten in ST, after writing HiLevelSP 66, SpareSP 9.5, NewSP 12 | "11 kept, 2 reset (MainProgram.RunTmr: TIMER → FBD_TIMER; MainProgram.Starts: COUNTER → FBD_COUNTER)"; done event `valuesKept: 11` and the two `resets` (since 2026-12-20 also `valuesByName`, the lines on tags kept by name); HiLevelSP 66, SpareSP 9.5, NewSP 12, Pump1 and LevelLog read back kept |
 
 `TestHardwareDownloadKeepsValuesUnlessReset` (LGA-037, LGA-047) is the
 repeatable check: download with values reset (85), write 70, online edit
@@ -2041,8 +2166,9 @@ in `definitions.L5X` (`target.logix.definitions`), and the writer puts it
 back.
 
 - **Why not from source.** Their source is in `lib/` too, but it is not
-  always faithful: a lone `CPT` comes back as `ADD`, and a type's hidden
-  `BIT` host member is lost. Nothing would show that on a definition nobody
+  always faithful: an `XPY` comes back as a `CPT`, and a BOOL in a host that
+  is no hidden SINT loses it. (A lone `CPT` and a type's usual hidden hosts
+  are carried since 2026-12-19, `@logix CPT` and `@logix bit`.) Nothing would show that on a definition nobody
   runs, so the bytes go back instead.
 - **One decision.** `cmd/naut` (`decideDefinitions`) compares what the
   writer makes from source with the file and gives every write and the diff
@@ -2759,6 +2885,19 @@ the online edit, the editor and the download are to use the same plan.
   anything may be overwritten; the project's says whether there is an edit to
   send. Without that second half, a routine that differs with nobody's edit (a
   writer that got better, say) would be sent as if the user had asked.
+- **A one-routine project's preset record** (the `settings` of `logix-base.json`:
+  the timer and counter presets a verified transfer left on the controller) is
+  cleared on disk before any download or online edit sends anything, and written
+  again only after the verify. A transfer that dies in between (a crash or a kill
+  of naut, a failed write) leaves no record, and with none an online edit refuses
+  any preset the two sides differ on; no claim is made about a power cut. The record
+  goes back ONLY when it is certain the controller still holds what it held: the
+  start-state refusal of a download, a keyswitch that kept the controller in Run,
+  or an import the editor's session saw fail and then read the routine back
+  unchanged (the SDK's word that an import did not take is not enough: the
+  controller may hold the routine all the same). Every other ending leaves the
+  record cleared and says so in one line. A record restored from git (an older commit's presets)
+  cannot be told from a fresh one: review it as you would any restored base.
 - **The fingerprint** (`diff.Fingerprints`) is taken of the form the diff
   compares: the canonical XML plus the parsed body, so a re-export or another
   Studio version is not a change. It folds less than the diff does (a literal in
@@ -2803,7 +2942,10 @@ the online edit, the editor and the download are to use the same plan.
   and an `OpcUaInfo` for no port are what Studio v38 writes into every export.
   Measured on a 5580 (38.11, 2026-12-16): a project imported without them comes
   back with exactly these values. The diff calls an item that differs in their
-  presence alone EQUIVALENT-TEXT and says so; the plan does not list it.
+  presence alone EQUIVALENT-TEXT and says so; the plan does not list it. An alias
+  tag's `DataExchangeId` that only the upload has is judged the same way: Logix
+  gives an alias one when it imports it without (the same controller,
+  2026-12-20). Two different ones, and one only the project has, are a change.
 - **`<Dependencies>` is derived.** An export lists in each type and Add-On
   Instruction the ones it uses. Measured on the same controller: a project
   imported without the lists comes back with them. The diff leaves a list out
@@ -2932,13 +3074,41 @@ refuses it).
   the upload's, so the upload may be at most 15 minutes old, checked when the
   plan is confirmed and again right before the send; connections drop; the
   prescan runs.
+- A new tag is compared with what Logix makes of it: `OpcUaAccess="None"` and an
+  alias's `DataExchangeId`, which the import gives it, are taken from the built
+  copy as the plan's, and the verify then holds the controller to them.
 - A block setting on a tag that no changed routine names rides with an
   unchanged routine that names it, sent as the controller has it, and the plan
   says which.
+- **An alias tag goes along as the controller has it.** The import retargets an
+  alias without a warning when the partial names another target, and an alias
+  loses its own comments (on a bit or a member) when its target is in the partial
+  and the alias is missing or stands ahead of it (measured with the SDK, v38,
+  2026-12-20). So each partial carries its base tags first, then the aliases the
+  routine names and every other alias that reaches one of its tags, each whole
+  and behind its target, and the plan counts them. A new alias goes when its
+  target is on the controller or goes with it. Only the tag and the module are
+  looked up: for a member, a bit, an array element or a point that does not
+  exist, a point of a chassis module named by its name instead of its slot, or
+  an output of an input card, the import says nothing and the build fails (measured with the SDK, v38, 2026-12-20), so
+  nothing is sent. Refused, because it cannot be
+  carried: an alias of another program with comments of its own, when its target
+  is in the partial. Refused, because nobody measured it: an alias of a produced
+  or consumed tag, of a block instance or a MESSAGE, of a program parameter, and
+  one with comments of its own on an I/O point. An alias that names a program's
+  tag from outside (`\P.R`) is followed to it, and refused in the same way. The
+  one-routine FBD download still refuses a routine that names an alias, and ends
+  at the read-back for one that names only the target of an alias with comments.
+- **A new program tag must not hide a controller tag the program uses.** Logix
+  looks in the program first. So `write --onto` and a download refuse a new
+  program tag of a controller tag's name while an alias of that program names
+  the controller's, or a routine of it, sent or left as it is, whose file does
+  not declare the name itself. No read-back can see it: the text of the alias and
+  of the routine is the same before and after. An online edit adds no tag. A
+  source-protected routine of the program is not looked into.
 - **It refuses, by name, nothing sent**: what the plan refuses; a known
   difference (`differing`), since a download replaces it; a new tag no sent
-  routine names; a routine that names an alias tag (what an overwrite import
-  does to an alias is not measured yet); what a write of the whole project
+  routine names; an alias tag it cannot carry (below); what a write of the whole project
   refuses of the definitions no program uses (#1962); a confirmation without
   the plan's token ("plan first"); pending or test edits, forced values, a
   safety controller;
@@ -3017,6 +3187,7 @@ Last checked against `main` on 2026-10-14.
 | 16 | nautilus does not create I/O modules itself: a program that uses rack I/O takes its modules from a Logix Designer export kept in the project, which the import writes, so a new module is added in Logix Designer first. | #275; LGA-052, LGA-053; §7b "Follow-up — the hardware configuration" | open, 2026-10-14 |
 | 17 | Import keeps a rung it cannot express as a comment and reports it; message instructions and the buffer copies that feed them are the largest gap. | corpus of 52 exports: 98.0% of rungs, 83% of routines whole (guide); like-for-like COP/CPS import since 2026-11-15 | open, 2026-11-15 |
 | 18 | Commercial licence terms (automation interface, pooling) are not settled. | §7b Phase A licence check (§1.4.10, §1.4.7) | open, 2026-10-14 |
+| 19 | The import checks only ladder: it writes each imported ladder routine and Add-On Instruction back through the Logix writer and keeps a rung that does not come back as the controller has it as Logix text, or as a comment where Logix text can't hold it and then the routine is not complete, but structured text and function block diagram routines are not checked. | `logix/importer/selfcheck.go`; `TestSelfCheckChangedRungIsKept`, `TestSelfCheckSplitRuleRunsTheSame` | open, 2026-12-20 |
 
 **Closed since the issue was filed (2026-10-10)**
 

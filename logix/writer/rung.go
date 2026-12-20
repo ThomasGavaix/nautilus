@@ -38,9 +38,14 @@ type rungCtx struct {
 	// midWrites are the tags this rung's mid-rung coils write, in scan
 	// order, as the Logix operand spells them.
 	midWrites []midWrite
+	// copies are the outputs the rungs in post copy (copyAfter).
+	copies []outCopy
 	// ons are the ONS storage bits the rung's header names (@logix ONS
 	// x=st), each taken by the edge it belongs to (takeONS).
 	ons []onsMark
+	// pulsed: the series so far holds a one-shot of the rung's condition
+	// (pulse.go): the power behind it is its pulse.
+	pulsed bool
 	// onsKind: the kind of edge (+, - or P) that took a marker, by tag
 	onsKind map[string]string
 }
@@ -48,6 +53,9 @@ type rungCtx struct {
 // midWrite is one coil ahead of other elements or in a branch leg: the
 // source reference, as the diagnostics name it, and the Logix operand.
 type midWrite struct{ src, logix string }
+
+// outCopy is one `Out => tag` of a call, copied on a rung after the call's.
+type outCopy struct{ inst, out, target string }
 
 func (lw *lowered) rung(r ld.Rung, notes string) {
 	// A rung kept as Logix text goes back as that text, unchanged, never
@@ -76,15 +84,28 @@ func (lw *lowered) rung(r ld.Rung, notes string) {
 	c.segments = append(c.segments, text)
 
 	comment := rungComment(notes, r.Comment)
+	// A ( RETURN ) is a TND, which ends the routine: the helpers that run
+	// after the call (a counter's reset) go ahead of the segment that holds
+	// it, or the controller would return before them. A counter splits its
+	// rung, so its call is never in that last segment.
+	last := -1
+	if len(c.post) > 0 && c.returns() {
+		last = len(c.segments) - 1
+	}
 	lw.rungs = append(lw.rungs, c.pre...)
 	for i, seg := range c.segments {
+		if i == last {
+			lw.rungs = append(lw.rungs, c.post...)
+		}
 		out := rungOut{Text: seg, Source: r.Name, Line: r.Line}
 		if i == 0 {
 			out.Comment = comment
 		}
 		lw.rungs = append(lw.rungs, out)
 	}
-	lw.rungs = append(lw.rungs, c.post...)
+	if last < 0 {
+		lw.rungs = append(lw.rungs, c.post...)
+	}
 }
 
 // series lowers a run of condition elements. top is true for the rung's
@@ -150,11 +171,14 @@ func (c *rungCtx) series(elems []ld.Element, top bool) string {
 			c.rail = rail
 			parts = append(parts, "["+strings.Join(legs, " ,")+" ]")
 		case "fb":
+			if c.calledAgain(e) {
+				continue
+			}
 			if isLocalTime(e.Type) {
 				// The import's copy right after the call folds into the GSV;
 				// when the instance is read elsewhere too, the call fills
 				// it and the copy is element for element.
-				if i+1 < len(elems) && elems[i+1].Kind == "assign" {
+				if i+1 < len(elems) && elems[i+1].Kind == "assign" && strings.TrimSpace(e.Args) == "" {
 					if dest, ok := localTimeCopy(e.Inst, elems[i+1].Text); ok {
 						skip = 1
 						if c.lw.clockFold[strings.ToLower(e.Inst)] {
@@ -169,6 +193,7 @@ func (c *rungCtx) series(elems []ld.Element, top bool) string {
 				}
 				c.lw.clockUsed[strings.ToLower(e.Inst)] = true
 				parts = append(parts, gsvLocalTime(e.Inst+"[0]"))
+				parts = append(parts, c.localTimeCopies(e)...)
 				continue
 			}
 			if strings.EqualFold(e.Type, setClockType) {
@@ -177,11 +202,24 @@ func (c *rungCtx) series(elems []ld.Element, top bool) string {
 				}
 				continue
 			}
+			if strings.EqualFold(e.Type, pulseType) && pulseMarked(c.r, e.Inst) {
+				// An import's one-shot of the condition so far: an ONS on
+				// the storage bit the header names (pulse.go).
+				if t, ok := c.pulse(e, parts, top, atRail); ok {
+					parts = append(parts, t)
+					c.pulsed = true
+				}
+				continue
+			}
 			if c.lw.blockType(e.Type) == "" && c.lw.blockSourceExists(e.Type) {
 				// A user block: an Add-On Instruction at the head of its
 				// rung, the condition so far on a helper rung (aoi.go).
 				if !top {
 					c.lw.diag(ruleTOFPosition, c.r.Line, c.r.Name, "%s:%s inside a branch: Logix skips an Add-On Instruction whose rung-in is false; put the block on its own rung", e.Inst, e.Type)
+					continue
+				}
+				if c.pulsed {
+					c.lw.diag(ruleONSStorage, c.r.Line, c.r.Name, "%s:%s behind a one-shot of the rung's condition (%s) is not written; end this rung in ( P x ) and call the block on x on the next", e.Inst, e.Type, pulseType)
 					continue
 				}
 				aoi, _ := c.lw.resolveAOI(e.Type, c.r.Line)
@@ -226,6 +264,7 @@ func (c *rungCtx) series(elems []ld.Element, top bool) string {
 				// headed by its done bit.
 				c.segments = append(c.segments, join(parts, top))
 				parts = []string{cont}
+				c.pulsed = false // power from here on is the done bit's
 				continue
 			}
 			parts = append(parts, cont)
@@ -285,6 +324,66 @@ func elemText(e ld.Element) string {
 	return e.Kind
 }
 
+// localTimeCopies writes a LOCAL_TIME call's `PIN => target` bindings as a
+// copy each, after the call's GSV in the same rung, as nautilus copies an
+// output only when the call ran. A binding Logix has no copy for is refused.
+func (c *rungCtx) localTimeCopies(e ld.Element) []string {
+	outs, why := localTimeOuts(e.Args)
+	if why != "" {
+		c.lw.diag(ruleFBPin, c.r.Line, c.r.Name, "%s:LOCAL_TIME: %s", e.Inst, why)
+		return nil
+	}
+	var texts []string
+	for _, o := range outs {
+		if why := c.localTimeTargetWhy(e.Inst, o); why != "" {
+			c.lw.diag(ruleFBPin, c.r.Line, c.r.Name, "%s:LOCAL_TIME: %s => %s: %s", e.Inst, o.pin, o.target, why)
+			continue
+		}
+		target, ok := c.ref(o.target)
+		if !ok {
+			continue
+		}
+		fn, args := localTimeOutCopy(e.Inst, o, target)
+		texts = append(texts, fn+"("+strings.ReplaceAll(args, ", ", ",")+")")
+	}
+	return texts
+}
+
+// localTimeTargetWhy says why the output o cannot be copied to its target,
+// "" when it can: the copy is accepted where the data box `{ target := out }`
+// is, with the same meaning. The target is a tag reference (not a number or
+// an expression, not the instance itself); the outputs are DINTs, which go
+// into a DINT, a REAL or an LREAL and into nothing narrower. MILLISECOND is a division by 1000
+// that Logix computes in REAL beside a REAL, so it takes an integer.
+func (c *rungCtx) localTimeTargetWhy(inst string, o localTimeOut) string {
+	if !localTimeTargetRe.MatchString(o.target) {
+		return "the target is not a tag or a member or element of one"
+	}
+	if base, _ := splitRef(o.target); strings.EqualFold(base, inst) {
+		return "the target is the clock's own tag"
+	}
+	if c.boolTarget(o.target) {
+		return "the target is a BOOL, and the clock's output is a number"
+	}
+	e := parseSTExpr(o.target)
+	if e == nil {
+		return ""
+	}
+	typ := (&stWriter{lw: c.lw}).typeOf(e)
+	switch {
+	case typ == "" || typ == "DINT":
+		return ""
+	case isRealType(typ):
+		if o.pin == "MILLISECOND" {
+			return "Logix divides in " + typ + " beside a " + typ + " target and would keep the fraction; copy it to a DINT"
+		}
+		return ""
+	}
+	return "cannot assign DINT to " + typ + " implicitly; the clock's outputs are DINTs"
+}
+
+var localTimeTargetRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*|\[[^\[\]]+\])*$`)
+
 // midCoil lowers a coil ahead of other elements or in a branch leg: it
 // writes the power that reached it and passes that same power on
 // (lang/ld). Logix's OTE, OTL and OTU do exactly that, and a later
@@ -301,7 +400,7 @@ func (c *rungCtx) midCoil(e ld.Element) (string, bool) {
 		c.lw.diag(ruleCoilPosition, c.r.Line, c.r.Name, "( RETURN ) must be the rung's last element")
 		return "", false
 	}
-	ref, ok := c.ref(e.Ref)
+	ref, ok := c.bitRef(e.Ref)
 	if !ok {
 		return "", false
 	}
@@ -317,7 +416,7 @@ func (c *rungCtx) midCoil(e ld.Element) (string, bool) {
 			kind, instr = "ft", "OSF"
 		}
 		st := c.edgeName(kind, e.Ref)
-		c.lw.genTag(st, c.r.Line, c.r.Name)
+		c.genEdgeTag(st)
 		return instr + "(" + st + "," + ref + ")", true
 	}
 	return "OTE(" + ref + ")", true
@@ -402,7 +501,7 @@ func (c *rungCtx) coils(coils []ld.Element) string {
 			ends = true
 			continue
 		}
-		ref, ok := c.ref(e.Ref)
+		ref, ok := c.bitRef(e.Ref)
 		if !ok {
 			continue
 		}
@@ -436,7 +535,7 @@ func (c *rungCtx) coils(coils []ld.Element) string {
 				kind = "ft"
 			}
 			st := c.edgeName(kind, e.Ref)
-			c.lw.genTag(st, c.r.Line, c.r.Name)
+			c.genEdgeTag(st)
 			if len(coils) != 1 {
 				// A leg of the output branch: OSR/OSF pass the rung condition
 				// on and clear their bit when it is false, as the edge coil
@@ -496,8 +595,21 @@ func edgeBesideRefusal(coils []ld.Element, edge ld.Element, conditioned bool) st
 	return ""
 }
 
+// bitRef is ref for a contact, a coil or a block's condition: the literal
+// TRUE or FALSE, negated or not, is refused. Sent as the word, Logix would
+// read a tag of that name (an import's True) where nautilus means the
+// literal. An argument of a block call is not one of these (an Add-On
+// Instruction's BOOL argument goes as 1 or 0), so ref does not look.
+func (c *rungCtx) bitRef(ref string) (string, bool) {
+	if t := strings.TrimSpace(ref); strings.EqualFold(t, "TRUE") || strings.EqualFold(t, "FALSE") {
+		c.lw.diag(ruleOperand, c.r.Line, c.r.Name, "%s: the literal %s has no form as a contact or a coil in a Logix rung; leave a contact that is always true out, and a rung that never runs has no form here", ref, strings.ToUpper(t))
+		return "", false
+	}
+	return c.ref(ref)
+}
+
 func (c *rungCtx) contact(ref string, neg bool) string {
-	r, ok := c.ref(ref)
+	r, ok := c.bitRef(ref)
 	if !ok {
 		return ""
 	}
@@ -661,6 +773,21 @@ func splitRef(ref string) (string, string) {
 // a writer one.
 var compareComplement = map[string]string{"GT": "LE", "GE": "LT", "LT": "GE", "LE": "GT", "EQ": "NE", "NE": "EQ"}
 
+// literalCompareAdvice says what to write for a compare (fn, with a negated
+// element already turned round) that takes the BOOL literal lit beside the
+// operand other. Only EQ and NE are a test of a BOOL, and the contact is the
+// operand's own, negated when the compare asks for the other state.
+func literalCompareAdvice(fn string, lit bool, other string) string {
+	why := "a BOOL literal has no form in a Logix compare"
+	if (fn != "EQ" && fn != "NE") || !isRef(other) || strings.EqualFold(other, "TRUE") || strings.EqualFold(other, "FALSE") {
+		return why
+	}
+	if (fn == "EQ") == lit {
+		return why + "; use a contact on " + other + " instead"
+	}
+	return why + "; use a negated contact on " + other + " instead"
+}
+
 func (c *rungCtx) compare(e ld.Element) (string, bool) {
 	fn := strings.ToUpper(e.Fn)
 	if _, ok := compareComplement[fn]; !ok {
@@ -713,6 +840,12 @@ func (c *rungCtx) compare(e ld.Element) (string, bool) {
 		if !numRe.MatchString(a) && !typedNumRe.MatchString(a) && !isRef(a) {
 			// An expression operand: the whole compare is a CMP.
 			return c.cmpExpr(fn, args, e)
+		}
+		if strings.EqualFold(a, "TRUE") || strings.EqualFold(a, "FALSE") {
+			// Sent as the word, Logix would read a tag of that name (an
+			// import's True) where nautilus means the literal.
+			c.lw.diag(ruleOperand, c.r.Line, c.r.Name, "%s(%s): %s", e.Fn, e.Args, literalCompareAdvice(fn, strings.EqualFold(a, "TRUE"), strings.TrimSpace(args[1-i])))
+			return "", false
 		}
 		op, ok := c.operand(a, e)
 		if !ok {
@@ -803,8 +936,9 @@ func splitArgs(args string) []string {
 
 // edgeName is lang/ld's implicit-instance name for an edge: kind, rung,
 // reference, with a counter for repeats of the same triple in one rung.
+// The rung is the one the header names for its edges, if any (edgeRung).
 func (c *rungCtx) edgeName(kind, ref string) string {
-	base := kind + "_" + sanitizeIdent(c.r.Name) + "_" + sanitizeIdent(ref)
+	base := kind + "_" + sanitizeIdent(edgeRung(c.r)) + "_" + sanitizeIdent(ref)
 	key := strings.ToLower(base)
 	n := c.seen[key]
 	c.seen[key] = n + 1
@@ -816,6 +950,34 @@ func (c *rungCtx) edgeName(kind, ref string) string {
 
 func sanitizeIdent(s string) string { return pragma.SanitizeIdent(s) }
 
+// genEdgeTag declares the storage (or output) bit of one of the rung's
+// edges, named after the rung its header's edge-rung marker names, if any.
+func (c *rungCtx) genEdgeTag(name string) {
+	marker := ""
+	if n := pragma.EdgeRung(c.r.Comment); n != "" {
+		marker = pragma.EdgeRungMarker(n)
+	}
+	c.lw.genTagMarked(name, c.r.Line, c.r.Name, marker)
+}
+
+// enRung is the rung name the enable helpers of r's calls take: the one
+// its header names (an import's, pragma.EnRung), else its own.
+func enRung(r ld.Rung) string {
+	if n := pragma.EnRung(r.Comment); n != "" {
+		return n
+	}
+	return r.Name
+}
+
+// edgeRung is the rung name the storage bits of r's edges take: the one its
+// header names (an import's, pragma.EdgeRung), else its own.
+func edgeRung(r ld.Rung) string {
+	if n := pragma.EdgeRung(r.Comment); n != "" {
+		return n
+	}
+	return r.Name
+}
+
 // edge lowers +Name / -Name. At the head of the rung a rising edge is the
 // Logix idiom XIC(Name)ONS(storage): ONS acts on the rung-in condition,
 // which there is Name alone. Anywhere else the rung-in condition includes
@@ -824,7 +986,7 @@ func sanitizeIdent(s string) string { return pragma.SanitizeIdent(s) }
 // bit holds the previous rung-in, initially 0, so a falling edge does not
 // fire on the first scan, exactly as nautilus's F_TRIG does not.
 func (c *rungCtx) edge(e ld.Element, head, top bool) string {
-	ref, ok := c.ref(e.Ref)
+	ref, ok := c.bitRef(e.Ref)
 	if !ok {
 		return ""
 	}
@@ -853,7 +1015,7 @@ func (c *rungCtx) edge(e ld.Element, head, top bool) string {
 	}
 	if e.Mode == "P" && head {
 		st := c.edgeName("rt", e.Ref)
-		c.lw.genTag(st, c.r.Line, c.r.Name)
+		c.genEdgeTag(st)
 		return "XIC(" + ref + ")ONS(" + st + ")"
 	}
 	kind, instr := "rt", "OSR"
@@ -862,8 +1024,8 @@ func (c *rungCtx) edge(e ld.Element, head, top bool) string {
 	}
 	st := c.edgeName(kind, e.Ref)
 	out := st + "_Q"
-	c.lw.genTag(st, c.r.Line, c.r.Name)
-	c.lw.genTag(out, c.r.Line, c.r.Name)
+	c.genEdgeTag(st)
+	c.genEdgeTag(out)
 	c.pre = append(c.pre, rungOut{Text: "XIC(" + ref + ")" + instr + "(" + st + "," + out + ")", Source: c.r.Name, Line: c.r.Line})
 	return "XIC(" + out + ")"
 }
@@ -896,7 +1058,9 @@ func (c *rungCtx) block(e ld.Element, top, isLast bool) (text, cont string, ok b
 		switch typ {
 		case "TP", "CTD", "CTUD":
 			alt = "its IEC semantics have no equivalent Logix instruction; " + alt
-		case "R_TRIG", "F_TRIG":
+		case "R_TRIG":
+			alt = pulseAlt(e.Inst)
+		case "F_TRIG":
 			alt = "write the edge as +Name / -Name"
 		case "SR", "RS":
 			alt = "write the latch as ( S X ) and ( R X ) coils"
@@ -920,7 +1084,7 @@ func (c *rungCtx) block(e ld.Element, top, isLast bool) (text, cont string, ok b
 		return "", "", false
 	}
 	var preset, reset string
-	var captures []rungOut // output copies, after the reset
+	var captures [][3]string // output copies, after the reset: pin, target, rung
 	for _, a := range splitArgs(e.Args) {
 		pin, val, isOut, ok := splitBinding(a)
 		if !ok {
@@ -943,9 +1107,9 @@ func (c *rungCtx) block(e ld.Element, top, isLast bool) (text, cont string, ok b
 				return "", "", false
 			}
 			if up == "Q" {
-				captures = append(captures, rungOut{Text: "XIC(" + e.Inst + "." + member + ")OTE(" + target + ")", Source: c.r.Name, Line: c.r.Line})
+				captures = append(captures, [3]string{pin, target, "XIC(" + e.Inst + "." + member + ")OTE(" + target + ")"})
 			} else {
-				captures = append(captures, rungOut{Text: "MOVE(" + e.Inst + "." + member + "," + target + ")", Source: c.r.Name, Line: c.r.Line})
+				captures = append(captures, [3]string{pin, target, "MOVE(" + e.Inst + "." + member + "," + target + ")"})
 			}
 		case up == "PT" && st == "TIMER", up == "PV" && st == "COUNTER":
 			preset = val
@@ -990,7 +1154,11 @@ func (c *rungCtx) block(e ld.Element, top, isLast bool) (text, cont string, ok b
 	}
 	// Captures copy the block's state as the IEC call leaves it: after
 	// the reset has had its say.
-	c.post = append(c.post, captures...)
+	for _, cp := range captures {
+		if !c.copyAfter(e, cp[0], cp[1], cp[2]) {
+			return "", "", false
+		}
+	}
 	instr := typ
 	if typ == "TONR" {
 		instr = "TON"
@@ -1014,7 +1182,7 @@ func (c *rungCtx) boolCond(expr string, e ld.Element) (string, bool) {
 		inner := strings.TrimSpace(expr[3:])
 		inner = strings.TrimSuffix(strings.TrimPrefix(inner, "("), ")")
 		if isRef(inner) {
-			ref, ok := c.ref(inner)
+			ref, ok := c.bitRef(inner)
 			if !ok {
 				return "", false
 			}
@@ -1036,7 +1204,7 @@ func (c *rungCtx) boolCond(expr string, e ld.Element) (string, bool) {
 		}
 		return "[" + strings.Join(parts, " ,") + " ]", true
 	case isRef(expr):
-		ref, ok := c.ref(expr)
+		ref, ok := c.bitRef(expr)
 		if !ok {
 			return "", false
 		}
@@ -1323,4 +1491,11 @@ func toTimeOfVar(val string) (string, bool) {
 		return "", false
 	}
 	return v, true
+}
+
+// returns reports whether the rung ends in a ( RETURN ).
+func (c *rungCtx) returns() bool {
+	ret := false
+	c.r.EachCoil(func(e ld.Element) { ret = ret || e.Mode == "RETURN" })
+	return ret
 }

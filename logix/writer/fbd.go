@@ -11,6 +11,7 @@ import (
 	"github.com/joyautomation/nautilus/lang/fbcatalog"
 	"github.com/joyautomation/nautilus/lang/fbd"
 	"github.com/joyautomation/nautilus/lang/ir"
+	"github.com/joyautomation/nautilus/lang/l5x"
 	"github.com/joyautomation/nautilus/lang/lint"
 	"github.com/joyautomation/nautilus/lang/st"
 	"github.com/joyautomation/nautilus/logix/fbdmap"
@@ -87,6 +88,13 @@ type fbdTag struct {
 	set []fbdSetting
 	// own is set for a program tag the project marks (Options.ProgramTags).
 	own *fbdOwn
+	// desc is the description the program's own declaration gives the tag
+	// (its trailing comment, declDescriptions); a marked tag's is the
+	// project's (own).
+	desc string
+	// def is the ladder and ST writer's definition of a program tag with
+	// an array's or a structure's start values (declareOwnedData).
+	def *tagDef
 }
 
 // fbdSetting is one stored setting the source states: the backing tag's
@@ -367,7 +375,7 @@ func (w *fbdWriter) page(net int) *fbdPage {
 // instance's backing tag with its initializer as Data.
 func (w *fbdWriter) declare() {
 	var owneds []*ownTag
-	defer func() { w.ownedDeclared(owneds) }()
+	defer func() { w.ownedDeclared(owneds); w.declDescriptions() }()
 	controller := map[string]bool{}
 	for _, n := range w.opts.ControllerScoped {
 		controller[strings.ToLower(n)] = true
@@ -379,6 +387,7 @@ func (w *fbdWriter) declare() {
 		}
 	}
 	for _, v := range w.m.Vars {
+		w.refuseLogixName(v)
 		typ := strings.ToUpper(strings.TrimSpace(v.Type))
 		scope := w.opts.Program
 		if pf, has := w.prag[v.Line]; has && pf.Kind == "tag" {
@@ -425,6 +434,11 @@ func (w *fbdWriter) declare() {
 			continue
 		}
 		init := strings.TrimSpace(v.Init)
+		if owned != nil && owned.data {
+			owneds = append(owneds, owned)
+			w.declareOwnedData(v, owned)
+			continue
+		}
 		if owned != nil {
 			init = owned.init
 			owneds = append(owneds, owned)
@@ -492,6 +506,27 @@ func (w *fbdWriter) declare() {
 			}
 			w.addTag(v.Name, strings.TrimSpace(v.Type), scope)
 		}
+	}
+}
+
+// refuseLogixName refuses a tag or a type whose name is no name on the
+// controller, as the ladder and ST writer does (logixnames.go).
+func (w *fbdWriter) refuseLogixName(v fbd.VarDecl) {
+	name := v.Name
+	if pt, ok := w.opts.ProgramTags[strings.ToLower(name)]; ok {
+		name = pt.Name
+	}
+	if word, ok := l5x.OperatorName(name); ok {
+		w.diagRule(ruleName, v.Line, "%s", operatorWhy(v.Name, word))
+	} else if was := l5x.LogixName(name); l5x.ReservedWord(was) {
+		w.diagRule(ruleName, v.Line, "%s", reservedWhy(v.Name, strings.ToUpper(was)))
+	}
+	typ := strings.TrimSpace(v.Type)
+	if m := arrayRe.FindStringSubmatch(typ); m != nil {
+		typ = m[4]
+	}
+	if why := typeNameWhy(typ); why != "" {
+		w.diagRule(ruleName, v.Line, "%s: type %s", v.Name, why)
 	}
 }
 
@@ -1638,7 +1673,7 @@ func (el *fbdEl) visiblePins() string {
 		return strings.Join(out, " ")
 	}
 	for p := range show {
-		out = append(out, p)
+		out = append(out, l5x.LogixName(p))
 	}
 	sort.Strings(out)
 	return strings.Join(out, " ")
@@ -1683,7 +1718,7 @@ func (w *fbdWriter) emit(b *strings.Builder) {
 				case "Block":
 					wr(`<Block Type="%s" ID="%d" X="%d" Y="%d" Operand="%s" VisiblePins="%s" HideDesc="false"/>`, el.typ, el.id, el.x, el.y, attr(w.logixOperand(el.operand)), el.visiblePins())
 				case "AddOnInstruction":
-					wr(`<AddOnInstruction Name="%s" ID="%d" X="%d" Y="%d" Operand="%s" VisiblePins="%s" HideDesc="false"/>`, attr(el.name), el.id, el.x, el.y, attr(w.logixOperand(el.operand)), el.visiblePins())
+					wr(`<AddOnInstruction Name="%s" ID="%d" X="%d" Y="%d" Operand="%s" VisiblePins="%s" HideDesc="false"/>`, attr(l5x.LogixName(el.name)), el.id, el.x, el.y, attr(w.logixOperand(el.operand)), el.visiblePins())
 				}
 			}
 		}
@@ -1698,11 +1733,11 @@ func (w *fbdWriter) emit(b *strings.Builder) {
 				}
 				s := fmt.Sprintf(`<%s FromID="%d"`, tag, l.from.id)
 				if l.fromParam != "" {
-					s += fmt.Sprintf(` FromParam="%s"`, attr(l.fromParam))
+					s += fmt.Sprintf(` FromParam="%s"`, attr(l5x.LogixName(l.fromParam)))
 				}
 				s += fmt.Sprintf(` ToID="%d"`, l.to.id)
 				if l.toParam != "" {
-					s += fmt.Sprintf(` ToParam="%s"`, attr(l.toParam))
+					s += fmt.Sprintf(` ToParam="%s"`, attr(l5x.LogixName(l.toParam)))
 				}
 				wr(`%s/>`, s)
 			}
@@ -1729,8 +1764,13 @@ func (w *fbdWriter) emitTags(b *strings.Builder, scope string, online bool) {
 		b.WriteByte('\n')
 	}
 	wr(`<Tags Use="Context">`)
-	for _, t := range list {
-		ext, rx, cst := w.tagAttrs(t)
+	for _, project := range list {
+		ext, rx, cst := w.tagAttrs(project)
+		if project.def != nil && !online {
+			emitTag(b, *project.def)
+			continue
+		}
+		t := project.forLogix()
 		rdx := radixOrDecimal(t.dataType)
 		if rx != "" {
 			rdx = rx
@@ -1764,7 +1804,7 @@ func (w *fbdWriter) emitTags(b *strings.Builder, scope string, online bool) {
 			if scalarTypes[strings.ToUpper(t.dataType)] != "" {
 				radix = fmt.Sprintf(` Radix="%s"`, rdx)
 			}
-			if t.own != nil && t.own.desc != "" {
+			if t.description() != "" {
 				wr(`<Tag Name="%s" TagType="Base" DataType="%s" Dimensions="%d"%s Constant="%t" ExternalAccess="%s">`, attr(t.name), attr(t.dataType), t.dim, radix, cst, ext)
 				ownDesc(wr, t)
 				wr(`</Tag>`)
@@ -1783,7 +1823,7 @@ func (w *fbdWriter) emitTags(b *strings.Builder, scope string, online bool) {
 			continue
 		}
 		if t.data == nil {
-			if t.own != nil && t.own.desc != "" {
+			if t.description() != "" {
 				wr(`<Tag Name="%s" TagType="Base" DataType="%s" Constant="%t" ExternalAccess="%s">`, attr(t.name), attr(t.dataType), cst, ext)
 				ownDesc(wr, t)
 				wr(`</Tag>`)
@@ -1878,6 +1918,18 @@ func fbdTimerData(dataType string, data []fbdMember) (l5k string, full []fbdMemb
 		{"Status", "DINT", "16#0000_0000"}, {"InstructFault", "BOOL", "0"}, {"PresetInv", "BOOL", "0"},
 	}
 	return "[1,0," + pre + ",0,0,0,0,0,0,4,0,0]", full, true
+}
+
+// forLogix is the tag under the controller's names (l5x.LogixName); the
+// writer's own table keeps the project's.
+func (t *fbdTag) forLogix() *fbdTag {
+	out := *t
+	out.name, out.dataType = l5x.LogixName(t.name), l5x.LogixName(t.dataType)
+	out.aoi = append([]aoiMember(nil), t.aoi...)
+	for i := range out.aoi {
+		out.aoi[i].Name = l5x.LogixName(out.aoi[i].Name)
+	}
+	return &out
 }
 
 // routine is the Routine-target partial export of the lowered routine;

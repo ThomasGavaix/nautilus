@@ -137,6 +137,11 @@ const sessionFresh = 10 * time.Second
 type editState struct {
 	// reopened: the agent dropped the session once already (#1410).
 	reopened bool
+	// base is the project's preset base as the first pass read it, when
+	// baseRead: a retry judges by it, not by what the guard's clear has left
+	// on disk since.
+	base     *Base
+	baseRead bool
 	// prior is the plan made before the controller's change counters were
 	// found moved, nil for none: the plan made after reading it again must
 	// be the same, or the edit is refused (#1757).
@@ -572,7 +577,10 @@ func (s *Session) edit(ctx context.Context, src string, st *editState) (*Report,
 	// A preset tuned on the controller, with the source still at the
 	// base, is kept and needs no fresh read: an online edit leaves it
 	// whatever the controller holds now.
-	base := Options{PresetBase: s.presetBase}.presetBase(s.log)
+	if !st.baseRead {
+		st.base, st.baseRead = Options{PresetBase: s.presetBase}.presetBase(s.log), true
+	}
+	base := st.base
 	j := judgeCodeValues(code, s.ctrl, base)
 	if (len(j.diffs) > 0 || s.preStale(code)) && s.opened.Before(started) {
 		s.log("reading the controller again before comparing presets and message parameters (upload, open, go online: about a minute)")
@@ -581,6 +589,9 @@ func (s *Session) edit(ctx context.Context, src string, st *editState) (*Report,
 			return done(err)
 		}
 		j = judgeCodeValues(code, s.ctrl, base)
+	}
+	for _, n := range j.notes {
+		s.log("%s", n)
 	}
 	if len(j.diffs) > 0 {
 		rep.CodeDiffs = j.diffs
@@ -617,7 +628,7 @@ func (s *Session) edit(ctx context.Context, src string, st *editState) (*Report,
 		if again, err := s.guard(ctx, st, rep, partial); err != nil {
 			return done(err)
 		} else if again {
-			return s.edit(ctx, src, &editState{reopened: st.reopened, prior: st.prior})
+			return s.edit(ctx, src, &editState{reopened: st.reopened, prior: st.prior, base: st.base, baseRead: st.baseRead})
 		}
 		s.log("the controller already runs this logic")
 		return done(nil)
@@ -643,13 +654,13 @@ func (s *Session) edit(ctx context.Context, src string, st *editState) (*Report,
 	if sessionGone(merr) && !st.reopened {
 		s.log("the agent no longer holds the online session; reopening it once")
 		s.drop()
-		return s.edit(ctx, src, &editState{reopened: true, prior: st.prior})
+		return s.edit(ctx, src, &editState{reopened: true, prior: st.prior, base: st.base, baseRead: st.baseRead})
 	}
 	rep.ModeBefore = string(mode)
 	if again, err := s.guard(ctx, st, rep, partial); err != nil {
 		return done(err)
 	} else if again {
-		return s.edit(ctx, src, &editState{reopened: st.reopened, prior: st.prior})
+		return s.edit(ctx, src, &editState{reopened: st.reopened, prior: st.prior, base: st.base, baseRead: st.baseRead})
 	}
 	// The point of no return (outcome.go, #1404): a cancel before here
 	// changed nothing; from the import on, only the deadline stops it.
@@ -663,6 +674,7 @@ func (s *Session) edit(ctx context.Context, src string, st *editState) (*Report,
 		return done(err)
 	}
 	st.sent = true
+	stays := stayLines(heldInputs(s.ctrl, gen), onlineWroteNoData)
 	s.log("%d difference(s) from the controller; replacing %s/%s online (FinalizeEdits)", len(rep.Diffs), s.prog, s.rout)
 	wctx, cancel := committed(ctx)
 	defer cancel()
@@ -672,6 +684,7 @@ func (s *Session) edit(ctx context.Context, src string, st *editState) (*Report,
 	// dropped, so the next edit reopens it and reads the controller first.
 	inDoubt := func(step string, err error) (*Report, error) {
 		s.drop()
+		rep.Warnings = append(rep.Warnings, stays...)
 		return done(&OutcomeUnknownError{Step: step, Err: err})
 	}
 	var replaced uint32
@@ -696,14 +709,14 @@ func (s *Session) edit(ctx context.Context, src string, st *editState) (*Report,
 			// The agent's word that it did not import: nothing changed.
 			s.log("the agent no longer holds the online session; reopening it once")
 			s.drop()
-			return s.edit(ctx, src, &editState{reopened: true, prior: st.prior})
+			return s.edit(ctx, src, &editState{reopened: true, prior: st.prior, base: st.base, baseRead: st.baseRead})
 		}
 		if unsettled(ierr) {
 			return inDoubt(step, ierr)
 		}
 		if logixd.IsFatal(ierr) { // a refused token: nothing was done
 			s.drop()
-			return done(ierr)
+			return done(&UnchangedError{ierr})
 		}
 		// The SDK's word that the import did not take (a rung that does
 		// not verify, say): nothing changed. The routine is read back all
@@ -711,11 +724,23 @@ func (s *Session) edit(ctx context.Context, src string, st *editState) (*Report,
 		// what the controller runs and never a count only that word
 		// vouches for; if it cannot be read, the session is dropped and
 		// the next edit reopens it.
+		//
+		// The word alone is not certain, though: the routine read back is
+		// what makes it so. Only a controller that holds the routine it held
+		// before, and a text sent that differs from it, make the failure an
+		// UnchangedError; a failed read, a changed routine, or a text sent
+		// no different from the old one (the compare then proves nothing)
+		// leave it a plain failure.
+		certain := false
 		if now, err := s.exportRoutine(wctx, xpath, path.Join(run, "routine.L5X")); err != nil {
 			s.drop()
 		} else {
+			certain = routineHeld(s.routines[s.prog+"/"+s.rout], now, want.Routines[rep.Program+"/"+rep.Routine])
 			s.adopt(now)
 			s.rebase(wctx, false, rep)
+		}
+		if certain {
+			return done(&UnchangedError{ierr})
 		}
 		return done(ierr)
 	}
@@ -753,12 +778,36 @@ func (s *Session) edit(ctx context.Context, src string, st *editState) (*Report,
 	}
 	s.adopt(&nowCmp)
 	rep.Verified = true
+	rep.Warnings = append(rep.Warnings, stays...)
 	// An online edit writes no tag data: what the controller held before
 	// it, it holds still.
 	rep.HeldPresets = j.held
+	rep.stampPresets(s.ctrl)
 	s.rebase(wctx, true, rep)
 	s.log("online edit live and verified: %s/%s replaced online, controller %s, %s", s.prog, s.rout, after, time.Since(started).Round(time.Millisecond))
 	return done(nil)
+}
+
+// routineHeld says the controller still holds the routine it held before an
+// import the SDK answered with an error: before is what the session read
+// earlier, now what it reads back, sent what the edit sent. When sent is no
+// different from before the compare proves nothing, and it is false.
+func routineHeld(before, now, sent *l5x.RoutineLogic) bool {
+	if before == nil || now == nil || sent == nil {
+		return false
+	}
+	typed := func(r *l5x.RoutineLogic) *l5x.Logic {
+		c := *r
+		if c.Type == "" {
+			c.Type = sent.Type
+		}
+		return &l5x.Logic{Tags: map[string]string{}, Routines: map[string]*l5x.RoutineLogic{"r": &c}}
+	}
+	if d, _ := l5x.LogicDiffRead(typed(sent), typed(before)); len(d) == 0 {
+		return false
+	}
+	d, _ := l5x.LogicDiffRead(typed(before), typed(now))
+	return len(d) == 0
 }
 
 // exportRoutine reads the edited routine back from the controller: a
@@ -815,6 +864,14 @@ func (s *Session) adopt(r *l5x.RoutineLogic) {
 	s.rungs = c.Rungs
 	s.lines = strings.Split(strings.TrimRight(c.Text, "\n"), "\n")
 	s.routType = c.Type
+	// The upload's copy too, which the next edit's heldInputs reads.
+	for _, p := range s.ctrl.Controller.Programs {
+		for _, r := range p.Routines {
+			if strings.EqualFold(p.Name, s.prog) && strings.EqualFold(r.Name, s.rout) {
+				r.Rungs, r.Text = c.Rungs, c.Text
+			}
+		}
+	}
 }
 
 // aoiRoutinesOf keeps only the Add-On Instruction routines of a logic

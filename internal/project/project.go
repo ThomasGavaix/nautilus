@@ -403,8 +403,8 @@ type LogixTarget struct {
 	// never touches the user's routine.
 	Side *LogixSide `yaml:"side"`
 	// Downloads says whether a download confirmed by flags (`naut logix
-	// deploy --download --yes --confirm NAME`, a script or a pipeline, not
-	// a name a person types at a prompt) may go to this controller:
+	// deploy --download --yes --confirm NAME --plan TOKEN`, a script or a
+	// pipeline, not a name a person types at a prompt) may go to this controller:
 	// "allowed", or "refused", the default. The editor's download and its
 	// Run button (naut logix serve) need it too (#1795): its HTTP API can
 	// be scripted. Allowed never weakens the download's own checks. Read
@@ -2893,6 +2893,23 @@ func StructureFor(file, manifestName string) lint.Config {
 // project governing file switches off in check: disable:; empty when the
 // file is in no project or the manifest does not read.
 func TargetQuietFor(file, manifestName, target string) map[string]bool {
+	if m := manifestGoverning(file, manifestName); m != nil {
+		return m.Check.TargetDisabled(target)
+	}
+	return nil
+}
+
+// LogixProgramTagsFor is LogixProgramTags of the project governing file;
+// nil when the file is in no project or the manifest does not read.
+func LogixProgramTagsFor(file, manifestName string) map[string]LogixProgramTag {
+	if m := manifestGoverning(file, manifestName); m != nil {
+		return m.LogixProgramTags()
+	}
+	return nil
+}
+
+// manifestGoverning reads the manifest governing file, nil for none.
+func manifestGoverning(file, manifestName string) *Manifest {
 	abs, err := filepath.Abs(file)
 	if err != nil {
 		return nil
@@ -2905,7 +2922,7 @@ func TargetQuietFor(file, manifestName, target string) map[string]bool {
 	if err != nil {
 		return nil
 	}
-	return m.Check.TargetDisabled(target)
+	return m
 }
 
 // PeersFor is the programs of the project governing file — every task's

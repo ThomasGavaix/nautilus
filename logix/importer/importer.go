@@ -22,6 +22,7 @@ package importer
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"sort"
 	"strings"
@@ -104,6 +105,11 @@ type Project struct {
 	// the imported ones kept as Logix text (@logix verbatim).
 	Routines, Complete        int
 	Rungs, Imported, Verbatim int
+	// ProtectedRoutines and ProtectedPrograms count the source-protected
+	// routines and programs the export has, which nothing but Logix reads:
+	// not carried, and a write onto an upload keeps them as the controller
+	// has them. They are not in Routines.
+	ProtectedRoutines, ProtectedPrograms int
 	// RoutineResults is one entry per program routine, in import order:
 	// what an online edit of it may do (logix/deploy).
 	RoutineResults []RoutineResult
@@ -116,6 +122,10 @@ type Project struct {
 	// UnkeptTags are the tags whose data would be kept but for a preset
 	// in it, "Label: why" (KeptTag.Unkept).
 	UnkeptTags []string
+	// libReads counts the times the import read its library files for its
+	// rungs' checks, libTexts the library texts it compiled for them: once
+	// each, however many rungs ask (librarySet).
+	libReads, libTexts int
 }
 
 // RoutineResult is one Logix program routine's import. Complete means
@@ -155,9 +165,78 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 	if f == nil || f.Controller == nil {
 		return nil, fmt.Errorf("importer: no controller in the export")
 	}
+	// Lowered again while a rung it carried turns out not to compile
+	// (net.go), and while the Logix writer would not give a rung back as
+	// the controller has it, for at most selfCheckPasses checks
+	// (selfcheck.go).
+	refused := map[rungAt]*refusal{}
+	forced := map[*l5x.Routine]*finding{}
+	checks := 0
+	for {
+		im, err := lowerExport(f, opts, refused, forced)
+		if err != nil {
+			return nil, err
+		}
+		bad, broken := im.notCompiling()
+		for r, why := range im.misplaced {
+			if refused[r] == nil && bad[r] == nil {
+				bad[r] = why
+			}
+		}
+		marked := false
+		if len(bad) == 0 {
+			// every lowering the import keeps is checked; from the last of the
+			// passes on, what a check finds is kept as Logix text or a comment
+			// and marks its routine, so none is left unchecked and unmarked
+			checks++
+			found, routines := im.selfCheck()
+			maps.Copy(bad, found)
+			if checks >= selfCheckPasses {
+				still := map[*l5x.Routine][]int{}
+				for r := range found {
+					still[r.routine] = append(still[r.routine], r.index)
+				}
+				for r, ats := range still {
+					if f := routines[r]; f == nil || f.quiet {
+						sort.Ints(ats)
+						whys := make([]string, len(ats))
+						for i, at := range ats {
+							whys[i] = found[rungAt{r, at}].text
+						}
+						routines[r] = &finding{why: fmt.Sprintf("still after %d checks: %s", selfCheckPasses, strings.Join(whys, "; ")), final: true}
+					}
+				}
+			}
+			// a marking stays; a note is the last check's, but for one the
+			// checks no longer look at (final)
+			for r, f := range forced {
+				if f.quiet && !f.final && (routines[r] == nil || *routines[r] != *f) {
+					delete(forced, r)
+					marked = true
+				}
+			}
+			for r, why := range routines {
+				if forced[r] == nil {
+					forced[r], marked = why, true
+				}
+			}
+		}
+		if len(bad) == 0 && !marked {
+			im.noteBroken(broken)
+			return im.finish()
+		}
+		maps.Copy(refused, bad)
+	}
+}
+
+// lowerExport lowers the export's types, Add-On Instructions and programs.
+// The rungs in refused keep their Logix text, each for its reason. A
+// routine in forced carries the self-check's finding: a note, and unless
+// the finding is quiet, the routine is not complete and its header says so.
+func lowerExport(f *l5x.File, opts Options, refused map[rungAt]*refusal, forced map[*l5x.Routine]*finding) (*importer, error) {
 	c := f.Controller
 	p := &Project{Files: map[string][]byte{}}
-	im := &importer{file: f, opts: opts, proj: p, aois: map[string]*l5x.AddOnInstruction{}, ctrl: map[string]*l5x.Tag{},
+	im := &importer{file: f, opts: opts, proj: p, refused: refused, forced: forced, aois: map[string]*l5x.AddOnInstruction{}, ctrl: map[string]*l5x.Tag{},
 		moved: map[string]bool{}, external: map[string]bool{}, aoiDeclared: map[string]bool{},
 		msgs: map[*l5x.Tag]*msgInfo{}, chanByKey: map[string]string{}, msgExtras: map[string]msgExtra{},
 		extraOwner: map[string]*l5x.Tag{}, timerRun: timersRun(f)}
@@ -185,8 +264,16 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 			p.note("", -1, "string-type", fmt.Sprintf("%s: a string type of length %d, declared as a STRING. On %s; %s", dt.Name, n, stmap.StringUnmeasured, stmap.NotMeasured))
 		}
 	}
+	for _, dt := range c.DataTypes {
+		if !dt.User() {
+			continue
+		}
+		if _, why := l5x.BitHosts(dt); why != "" {
+			p.note("", -1, "bit-host", fmt.Sprintf("%s: %s, so its bits come across as BOOLs of their own, and a write of the type sends plain BOOLs", dt.Name, why))
+		}
+	}
 	if strings.TrimSpace(typesSrc) != "" {
-		p.Files["lib/logix_types.st"] = []byte("(* Generated by `naut logix import` from the " + c.Name + " export: the\n   project's user-defined types. Do not edit; re-run the import. *)\n\n" + typesSrc)
+		im.addLib("logix_types.st", []byte("(* Generated by `naut logix import` from the "+c.Name+" export: the\n   project's user-defined types. Do not edit; re-run the import. *)\n\n"+typesSrc))
 	}
 
 	// Add-On Instructions: a FUNCTION_BLOCK each, in lib/.
@@ -199,6 +286,7 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 
 	// Programs: a PROGRAM per routine.
 	selected := map[string]bool{}
+	im.selected = selected
 	for _, n := range opts.Programs {
 		selected[strings.ToLower(n)] = true
 	}
@@ -229,7 +317,6 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 			ordered = append(ordered, prog)
 		}
 	}
-	var tasks []manifestTask
 	for _, prog := range ordered {
 		if len(selected) > 0 && !selected[strings.ToLower(prog.Name)] {
 			continue
@@ -238,13 +325,27 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 		if task == nil {
 			p.note(prog.Name, -1, "unscheduled", "the program is in no task; imported with the default scan")
 		}
+		for _, e := range prog.EncodedRoutines {
+			p.ProtectedRoutines++
+			if e.Name == "" {
+				e = &l5x.EncodedRoutine{Name: "(no name)"}
+			}
+			p.note(prog.Name+"/"+e.Name, -1, "protected", "the routine is source-protected: naut cannot read it, so it is not carried, and a write onto an upload keeps it as the controller has it. It may name any tag of the program or of the controller, so none of them is taken for unused or for the writer's")
+		}
 		files, rec := im.importProgram(prog, task)
 		for _, pf := range files {
 			if !pf.Unscheduled {
-				tasks = append(tasks, manifestTask{progFile: pf, Task: task})
+				im.tasks = append(im.tasks, manifestTask{progFile: pf, Task: task})
 			}
 		}
 		im.records = append(im.records, recordTask{rec, task})
+	}
+	for _, e := range c.EncodedPrograms {
+		if len(selected) > 0 && !selected[strings.ToLower(e.Name)] {
+			continue
+		}
+		p.ProtectedPrograms++
+		p.note(e.Name, -1, "protected", "the program is source-protected: naut cannot read its tags or routines, so it is not carried, and a write onto an upload keeps it as the controller has it. It may name any controller tag, so none of them is taken for unused or for the writer's")
 	}
 	im.decideRecord()
 	if !im.record {
@@ -254,6 +355,15 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 			}
 		}
 	}
+	im.noteLostPresets()
+	return im, nil
+}
+
+// finish writes what goes with the lowered files: the tags, the hardware,
+// the manifest and the definitions.
+func (im *importer) finish() (*Project, error) {
+	f, p, tasks, selected := im.file, im.proj, im.tasks, im.selected
+	c := f.Controller
 
 	// Controller tags: the generated tag file, with roles refined by what
 	// the imported logic writes.
@@ -270,10 +380,13 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 	// marked with the program they go back to (target.logix.programs).
 	// One a file declares itself (a block instance, VAR) is not declared
 	// again.
-	if im.record {
+	// A program of one routine does so for its structures that start at
+	// values only (promotedStructs).
+	{
 		for _, rt := range im.records {
 			prog := programNamed(c, rt.Name)
-			if prog == nil {
+			only := im.starts[rt.Name]
+			if prog == nil || !im.record && only == nil {
 				continue
 			}
 			ptags, err := l5x.Tags(f, l5x.TagsOptions{Scope: prog.Name, KnownTypes: im.types, Constants: true})
@@ -281,11 +394,14 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 				return nil, err
 			}
 			for _, pt := range prog.Tags {
-				byIdent[l5x.Ident(prog.Name)+"_"+l5x.Ident(pt.Name)] = pt
+				// Not a controller tag's own name: that tag keeps its type.
+				if n := l5x.Ident(prog.Name) + "_" + l5x.Ident(pt.Name); im.ctrl[strings.ToLower(n)] == nil {
+					byIdent[n] = pt
+				}
 			}
 			for _, t := range ptags {
 				own, _ := strings.CutPrefix(t.Name, l5x.Ident(prog.Name)+"_")
-				if rt.Vars[strings.ToLower(own)] {
+				if rt.Vars[strings.ToLower(own)] || !im.record && !only[strings.ToLower(own)] {
 					continue
 				}
 				if c := im.ctrl[strings.ToLower(t.Name)]; c != nil {
@@ -311,7 +427,8 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 	var unstarted []string // alias inputs the logic reads (#1579)
 	for _, t := range tags {
 		k := strings.ToLower(t.Name)
-		if im.moved[k] && !im.external[k] {
+		ck := strings.ToLower(l5x.LogixName(t.Name)) // moved and external go by the controller's name
+		if im.moved[ck] && !im.external[ck] {
 			continue // a block instance now, declared by its program
 		}
 		if im.written[k] {
@@ -338,7 +455,7 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 				// parameters' defaults, as the writer's init: reads it.
 				// A tag holds a block instance only as role: state.
 				t.Role = "state"
-				_, _, vals := aoiCarried(a, src.Value, im, false)
+				_, _, vals := aoiCarried(a, src.Value, im, nil)
 				if len(vals) > 0 {
 					init := map[string]any{}
 					for k, v := range vals {
@@ -397,7 +514,7 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 					t.Init = z
 				}
 			}
-			if t.Init == nil && t.Role == "input" && t.Alias != "" && im.external[k] {
+			if t.Init == nil && t.Role == "input" && t.Alias != "" && im.external[ck] {
 				unstarted = append(unstarted, t.Name)
 			}
 			if carried, why := im.carriedMessage(src, t); carried != "" {
@@ -408,7 +525,7 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 			} else if why != "" {
 				p.note("", -1, "tag", t.Name+" (MESSAGE): "+why)
 			}
-			if why := im.notWritten(src, t); why != "" && !im.external[k] {
+			if why := im.notWritten(src, t); why != "" && !im.external[ck] {
 				p.note("", -1, "tag", t.Name+" ("+logixTypeOf(src)+"): "+why)
 			}
 		}
@@ -426,6 +543,11 @@ func Import(f *l5x.File, opts Options) (*Project, error) {
 		role := "input"
 		if im.written[strings.ToLower(n)] {
 			role = "output"
+		}
+		if im.ioClaimed[strings.ToLower(n)] {
+			// the export's own alias tag of this point (naut's write adds
+			// one): it is the alias, already in the list
+			continue
 		}
 		tags = append(tags, tagfile.Tag{Name: n, Role: role, Alias: im.ioAliases[n], Desc: "I/O point " + im.ioAliases[n] + ", aliased by the import"})
 		if role == "input" {
@@ -844,30 +966,68 @@ func (p *Project) reasons(kept bool) []string {
 }
 
 type importer struct {
+	// refused are the rungs an earlier lowering carried as ladder that does
+	// not compile; ladders the ladder files written, for that check (net.go).
+	refused map[rungAt]*refusal
+	// forced are the ladder routines the self-check marked not complete,
+	// with why (selfcheck.go).
+	forced map[*l5x.Routine]*finding
+	// misplaced are helper rungs this lowering folded into a call that
+	// came out where the writer would not give them back in their place
+	// (a continuation that stays a rung of its own): the next lowering
+	// refuses them from the start (lower).
+	misplaced map[rungAt]*refusal
+	ladders   []ladderFile
+	// selected are the programs asked for, lower-cased, none for all; tasks
+	// the program files a task runs.
+	selected map[string]bool
+	tasks    []manifestTask
 	// records is each imported program's target.logix.programs entry and
 	// its Logix task; record is set when the manifest carries them
 	// (decideRecord).
 	records []recordTask
 	record  bool
+	// starts are, by program (the project's only one, of one routine), the
+	// structure tags that become tags of the project (promotedStructs).
+	starts map[string]map[string]bool
 	// unstarted: the alias inputs the logic reads, for the manifest's driver stub (#1754).
 	unstarted []string
+	// pulses are the instances of one-shots declared in each Logix
+	// program's files so far, lower-cased: the program has one scope.
+	pulses map[scopedTag]bool
+	// near caches the names each program's or block's routines have (namesNear).
+	near map[string]map[string]bool
+	// libs is the library files as the rungs' checks read them (librarySet),
+	// nil when a file came since.
+	libs *librarySet
 	// texts caches each routine's lower-cased logic text (textOf).
 	texts map[*l5x.Routine]string
 	// aliasIdx caches the export's alias links (aliases).
 	aliasIdx *aliasIndex
 	// realNoted: the REAL-to-integer store note is given (once).
 	realNoted bool
+	// litNoted are the names noteLiteralNames has said, by owner.
+	litNoted map[string]bool
 	// timerRun names every timer a TON, TOF or RTO runs anywhere in the
 	// export, lower-cased (#793): a write to its ACC or PRE has no
 	// nautilus form.
 	timerRun map[string]bool
-	file     *l5x.File
-	opts     Options
-	proj     *Project
-	aois     map[string]*l5x.AddOnInstruction
-	snaps    map[*l5x.AddOnInstruction]map[string]bool // snapshotOutputs, by AOI
-	ctrl     map[string]*l5x.Tag
-	types    map[string]bool
+	// ttBad names the timers whose TT the self-check does not respell,
+	// once it asks (ttUnsafe).
+	ttBad map[string]bool
+	// nameUse counts the names the export's logic names, once the
+	// self-check asks (nameUses).
+	nameUse *nameCounts
+	// unusedBlocks are the Add-On Instructions nothing uses, lower-cased,
+	// as the self-check last found them (carriedDefinitions).
+	unusedBlocks map[string]bool
+	file         *l5x.File
+	opts         Options
+	proj         *Project
+	aois         map[string]*l5x.AddOnInstruction
+	snaps        map[*l5x.AddOnInstruction]map[string]bool // snapshotOutputs, by AOI
+	ctrl         map[string]*l5x.Tag
+	types        map[string]bool
 	// written collects controller tags the imported logic drives, for
 	// the tag file's roles.
 	written map[string]bool
@@ -883,6 +1043,15 @@ type importer struct {
 	// ioAliases are the alias tags the import made for rack points the
 	// logic named directly: tag name → Logix operand.
 	ioAliases map[string]string
+	// The names of the rack points' aliases are chosen once for the export
+	// (planIO): ioNames by the lower-cased operand, ioPoints that operand's
+	// spelling, ioProgs the programs whose routines name it, ioGiven the
+	// names given out, ioClaimed those that are an alias tag of the export.
+	ioNames   map[string]string
+	ioPoints  map[string]string
+	ioProgs   map[string]map[string]bool
+	ioGiven   map[string]bool
+	ioClaimed map[string]bool
 	// hardware is the project's hardware configuration file, "" for none.
 	hardware string
 	// definitions is target.logix.definitions, nil when a program uses
@@ -1075,7 +1244,7 @@ func (im *importer) manifest(tasks []manifestTask) []byte {
 		// One program: tell the writer its Logix names, so a deploy (or
 		// `naut logix write`) puts it back where it was.
 		t := tasks[0]
-		if t.Program != "" && t.Program != l5x.Ident(t.Program) {
+		if t.Program != "" && (t.Program != l5x.Ident(t.Program) || len(im.starts[t.Program]) > 0) {
 			fmt.Fprintf(&b, "    program: %s\n", t.Program)
 		}
 		if t.Routine != "" && t.Routine != "MainRoutine" {
@@ -1166,6 +1335,25 @@ func (im *importer) decideRecord() {
 	im.record = true
 }
 
+// hidden is whether a source-protected routine or program may name a tag of
+// the program prog ("" for a controller tag; a protected program names
+// controller tags only, its own tags are its own): what a count of the
+// readable routines' names says about the tag is then not the whole story,
+// so the import takes nothing for unused, for the writer's, or for one no
+// rung runs.
+func (im *importer) hidden(prog string) bool {
+	c := im.file.Controller
+	if len(c.EncodedPrograms) > 0 && prog == "" {
+		return true
+	}
+	for _, p := range c.Programs {
+		if len(p.EncodedRoutines) > 0 && (prog == "" || strings.EqualFold(p.Name, prog)) {
+			return true
+		}
+	}
+	return false
+}
+
 // programNamed is the export's program of that name, nil when none.
 func programNamed(c *l5x.Controller, name string) *l5x.Program {
 	for _, p := range c.Programs {
@@ -1188,6 +1376,13 @@ func (im *importer) writeRecord(b *strings.Builder) {
 	b.WriteString("    # One Logix program per entry; its routines run in the order of tasks:.\n    programs:\n")
 	for _, r := range im.records {
 		fmt.Fprintf(b, "      - name: %s\n        main: %s\n", yamlName(r.Name), yamlName(r.Main))
+		if len(r.Protected) > 0 {
+			var names []string
+			for _, n := range r.Protected {
+				names = append(names, yamlName(n))
+			}
+			fmt.Fprintf(b, "        protected: [%s] # source-protected: no file, kept as the controller has them\n", strings.Join(names, ", "))
+		}
 		if d := r.Dispatcher; d != nil {
 			fmt.Fprintf(b, "        dispatcher: { sheets: %d", d.Sheets)
 			if len(d.Descriptions) > 0 {

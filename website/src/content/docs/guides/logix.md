@@ -71,7 +71,13 @@ wrote demoline/MainProgram.ld
 wrote demoline/nautilus.yaml
 wrote demoline/tags/logix.yaml
 1 ladder routine, 1 complete; 2 rungs, 2 carried
+target.logix in nautilus.yaml: comm-path is needed to deploy (...); host is for naut logix serve and online edits (...); agent is optional: ...
 ```
+
+The last line says which `target.logix` keys the import left out and what
+each is for: the `comm-path` is needed to deploy, the `host` is for `naut
+logix serve` and online edits, and the `agent` (the `logixd` URL) is optional,
+since `naut` also reads `NAUTILUS_LOGIXD_URL`.
 
 Every ladder routine becomes a nautilus PROGRAM in ladder source, with its
 rung comments, its tags' descriptions and their initial values
@@ -112,6 +118,52 @@ with `--host 127.0.0.1`. Like a controller, it refuses to read an Add-On
 Instruction's local tags whose External Access is None, so what you see
 through it is what you would see on the real one.
 
+### A running controller and no file
+
+You do not need an `.ACD` or an L5X to start. If you can reach the controller,
+ask it for its own project, make that a nautilus project, and carry on from
+there. Each step names what it needs; the [`logixd`
+agent](#half-two-driving-a-project--the-logixd-agent) does the upload, so
+you need it and a comm path (`naut logix browse` lists the ones it allows).
+
+```bash
+# 1. Upload what the controller is running, as L5X. Reads only; about 40 s.
+naut logix upload --comm-path 'AB_ETH-1\10.0.0.5\Backplane\0' -o Plant.L5X
+
+# 2. Make it a nautilus project. --comm-path and --host go into the manifest.
+naut logix import --project plant \
+  --comm-path 'AB_ETH-1\10.0.0.5\Backplane\0' --host 10.0.0.5 Plant.L5X
+
+# 3. Check it.
+naut check plant
+naut logix diff --project plant Plant.L5X       # what it lists is what to look at before you change anything
+
+# 4. Add `writes: allowed` under target.logix in plant/nautilus.yaml.
+#    It lets nautilus change the running controller; --online is refused without it.
+
+# 5. Change a rung in plant/, then see the plan and send it.
+naut logix deploy plant                          # the plan: nothing is sent
+naut logix deploy --online plant                 # the one routine you changed
+```
+
+The import ends by saying which `target.logix` keys it left out and what each
+is for. The `comm-path` is needed to deploy (the flag above sets it). The `host`
+is for `naut logix serve` and online edits, not for a download. The `agent` is
+optional: `naut` finds `logixd` from `NAUTILUS_LOGIXD_URL`, then its default
+URL, and a manifest `agent:` only pins one. The import never sets three other
+keys, on purpose. `writes: allowed` lets nautilus change a running controller,
+`downloads: allowed` lets it stop one, and `serial` pins which controller a
+download may go to. Add each when you want it; [Writes to a running
+controller](/guides/logix-authoring/#writes-to-a-running-controller) says what
+each allows. The import prints a long list of notes about things Logix does at
+an edge nobody has measured on a controller. It folds only notes that say the
+same thing in the same words into one line with a count and the places; a note
+that differs, or that says nautilus faults the scan, keeps its own line, and
+`--verbose` prints every note on its own.
+
+The rest of the loop, the plan and its checks, and what an import carries, are
+in [Authoring for Logix](/guides/logix-authoring/#the-loop).
+
 ---
 
 The rest of this page is the reference behind those steps. There are two
@@ -149,7 +201,9 @@ has to leave descriptions empty. Reading the L5X recovers them.
 
 UDTs come across as real IEC types. A Logix UDT has no BOOL members — an
 authored BOOL is exported as a hidden byte host plus `BIT` overlays — so
-nautilus drops the hosts and declares the BOOLs you actually wrote:
+nautilus declares the BOOLs you actually wrote. The import also notes each
+one's bit (`@logix bit`), so a write gives the
+[hidden hosts back](/guides/logix-authoring/#attributes-on-members-parameters-and-blocks-logix):
 
 ```
 Analog_Input : STRUCT
@@ -157,6 +211,7 @@ Analog_Input : STRUCT
   EU : REAL;
   Alarms : Limits;
   History : ARRAY [0..9] OF REAL;
+  (* @logix bit: ZZZZZZZZZZAnalog_In6.0 *)
   Fault : BOOL;
 END_STRUCT;
 ```
@@ -234,6 +289,11 @@ time is in Logix Designer.
   (`--tags` narrows it with globs such as `"Program:MainProgram.*"`).
   Controller-scope tags keep their names. A program-scope tag is served as
   `<Program>_<Tag>`, because two programs may each have a `Sts`.
+- **A name that is an IEC keyword** (`retain`, `of`, `to`) has a `_` after it
+  in a project `naut logix import` writes, and
+  [goes back without it](/guides/logix-authoring/#names-that-are-iec-keywords). Serve shows a tag under the
+  controller's name (`retain`) and a structure's member under the project's
+  (`Motor.retain_`). A set-value and `naut test --target logix` take either.
 - **A struct tag's type is on `/api/meta`.** A UDT or Add-On Instruction
   instance is named by its controller type, so the editor's instance
   picker lists the controller's instances of a block (controller- and
@@ -444,6 +504,10 @@ request starts it and answers `503` with `Retry-After` until it is done,
 then the copy comes back with an `ETag`. `POST /api/logix/l5x/refresh`
 uploads again, and so does every online edit or download from the editor.
 A refresh that fails keeps the last copy and says why in `X-Upload-Error`.
+With an [`auth:` block](/guides/auth/), starting an upload needs the `edit`
+permission, by either route. A `GET` from someone who may only read gets the
+copy the server holds; while no upload has been started it answers `409`,
+saying who has to start one, and starts nothing.
 It needs no nautilus project, so a controller you only want to look at
 works too.
 
@@ -491,6 +555,14 @@ Browser, or name it in the agent's `LOGIXD_COMM_ALLOW`, and try again.
 
 ### Online edits
 
+If you have a nautilus project of the controller (see [A running controller
+and no file](#a-running-controller-and-no-file)), edit the project and run
+`naut logix deploy --online` from it. It uploads the controller, plans what
+changed, and sends the one routine you changed, with the checks and the plan
+described in [Authoring for Logix](/guides/logix-authoring/#online-edit-of-one-routine).
+You do not make an L5X by hand.
+
+`push` is the lower level, for when you do have a hand-made L5X of rungs.
 `--finalize` sends the change to the controller and, if it is in Run,
 assembles it, in one step. It requires `--comm-path`: offline the SDK
 **ignores** the option, so without it the edit would land as pending edits

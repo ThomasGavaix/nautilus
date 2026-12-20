@@ -1,6 +1,7 @@
 package writer
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/joyautomation/nautilus/lang/l5x"
@@ -68,7 +69,7 @@ func (lw *lowered) programTagsBack() {
 		owns[strings.ToLower(to)] = from
 	}
 	for _, t := range kept {
-		if from, clash := owns[strings.ToLower(t.Name)]; clash && lw.namesTag(t.Name) {
+		if from, clash := owns[strings.ToLower(l5x.LogixName(t.Name))]; clash && lw.namesTag(t.Name) {
 			lw.diag(ruleProgramTag, t.Line, "", "the routine names controller tag %s and %s, which is program %s's tag %s: written back, both would be the program's tag; rename one of them", t.Name, spelled[from], lw.opts.Program, rename[from])
 		}
 	}
@@ -86,16 +87,27 @@ func (lw *lowered) programTagsBack() {
 		// text (comments included) as it reads any, and the tree's text
 		// the same way.
 		lw.stTree = strings.Split(renameIdents(strings.Join(lw.stTree, "\n"), rename, true), "\n")
-		if !stCheckSame(lw.stLines, lw.stTree) {
-			lw.stLines = lw.stTree
-			lw.warnSTSource(lw.opts.Program, 1+strings.Count(lw.stSrc.src[:lw.stSrc.b0], "\n"), len(lw.stSrc.coms) > 0, lw.stSrc.src)
-		}
+		lw.recheckST()
+	}
+}
+
+// programTagShown is a project tag with the program's tag it stands for.
+func programTagShown(name string, pt ProgramTag) string {
+	return fmt.Sprintf("%s (program %s's tag %s)", name, pt.Program, pt.Name)
+}
+
+// recheckST checks the finished ST text against the tree's once both are
+// renamed, and falls back to the tree's where they differ.
+func (lw *lowered) recheckST() {
+	if !stCheckSame(lw.stLines, lw.stTree) {
+		lw.stLines = lw.stTree
+		lw.warnSTSource(lw.opts.Program, 1+strings.Count(lw.stSrc.src[:lw.stSrc.b0], "\n"), len(lw.stSrc.coms) > 0, lw.stSrc.src)
 	}
 }
 
 func (lw *lowered) progTagNamed(name string) string {
 	for _, t := range lw.progTags {
-		if strings.EqualFold(t.Name, name) {
+		if strings.EqualFold(l5x.LogixName(t.Name), name) {
 			return t.Name
 		}
 	}
@@ -110,10 +122,13 @@ func (lw *lowered) namesTag(name string) bool {
 			return true
 		}
 	}
-	if strings.Contains(renameIdents(strings.Join(lw.stLines, "\n"), probe, true), "\x00") {
-		return true
-	}
-	return false
+	return namedIn(lw.stLines, name)
+}
+
+// namedIn reports whether ST text names the tag.
+func namedIn(st []string, name string) bool {
+	probe := map[string]string{strings.ToLower(name): "\x00"}
+	return strings.Contains(renameIdents(strings.Join(st, "\n"), probe, true), "\x00")
 }
 
 // renameIdents is l5x.RenameIdents: the import renames a promoted
