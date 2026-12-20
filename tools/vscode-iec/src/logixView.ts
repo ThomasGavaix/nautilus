@@ -347,6 +347,16 @@ class RoutinePanels implements vscode.Disposable {
     }
   }
 
+  /** Code of an SFC step as a read-only ST document beside its chart. */
+  private async openCode(key: string, title: string, code: string): Promise<void> {
+    const name = title.replace(/[^\w.\[\]-]/g, "_");
+    const uri = vscode.Uri.from({ scheme: ST_SCHEME, path: `/${name}.st`, query: `action=${key}` });
+    this.stText.set(uri.toString(), code + "\n");
+    this.stChanged.fire(uri);
+    const doc = await vscode.workspace.openTextDocument(uri);
+    await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside, preview: true });
+  }
+
   private stKeyOf(uri: vscode.Uri): string | undefined {
     if (uri.scheme !== ST_SCHEME) return undefined;
     for (const [k, d] of this.stDocs) if (d.uri.toString() === uri.toString()) return k;
@@ -546,7 +556,9 @@ class RoutinePanels implements vscode.Disposable {
       if (panel.active) this.focus(key, aoi, sourceOf);
     });
     this.focus(key, aoi, sourceOf);
-    const msgSub = panel.webview.onDidReceiveMessage((msg: { type?: string }) => {
+    const msgSub = panel.webview.onDidReceiveMessage((msg: { type?: string; title?: string; code?: string }) => {
+      // An SFC action's code, beside the chart.
+      if (msg?.type === "openAction") return void this.openCode(key, msg.title ?? "action", msg.code ?? "");
       // Read-only and scoped: no live write from here, whatever arrives.
       if (readOnlyDiagramMessage(panel, msg)) return;
       if (msg?.type === "toggleLive") void vscode.commands.executeCommand("nautilus.liveValues.toggle");

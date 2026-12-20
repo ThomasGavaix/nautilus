@@ -219,7 +219,10 @@
 	let peek = $state<{ title: string; code: string } | null>(null);
 	function peekActions(title: string, names: string[]) {
 		const code = names.map((n) => actionFor(n)).filter((a) => !!a).map((a) => `ACTION ${a.name}\n${a.body.trim()}`);
-		if (code.length) peek = { title, code: code.join('\n\n') };
+		if (!code.length) return;
+		// VS Code opens it as an ST file; a page with no editor shows it here.
+		if ((window as { nautilusNoEditor?: boolean }).nautilusNoEditor) peek = { title, code: code.join('\n\n') };
+		else post({ type: 'openAction', title, code: code.join('\n\n') });
 	}
 
 	function renameStep(ev: Event, p: PlacedStep) {
